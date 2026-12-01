@@ -191,6 +191,12 @@ export const api = {
       }
     ).then((r) => handleResponse<TransferItem>(r)),
 
+  switchToHttpRelay: (transferId: string) =>
+    fetch(`${BASE_URL}/api/transfers/${transferId}/switch-http`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+    }).then((r) => handleResponse<TransferItem>(r)),
+
   completeTransfer: (transferId: string, transport = 'webrtc') =>
     fetch(`${BASE_URL}/api/transfers/${transferId}/complete?transport=${transport}`, {
       method: 'POST',

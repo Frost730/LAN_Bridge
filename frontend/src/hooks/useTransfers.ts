@@ -107,6 +107,9 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
   // Set of transfer IDs where either sender or receiver requires Strict P2P Only
   const strictP2PByTransferRef = useRef<Set<string>>(new Set());
 
+  // Set of transfer IDs explicitly switched to HTTP Relay after a P2P timeout
+  const forceHttpByTransferRef = useRef<Set<string>>(new Set());
+
   // Always compute correct direction relative to current device
   const normalizeTransfer = useCallback((t: TransferItem): TransferItem => ({
     ...t,
@@ -471,8 +474,9 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
     const targetDeviceId = files[0].targetDeviceId;
     const overallTotalSize = files.reduce((acc, f) => acc + f.fileObj.size, 0);
     const engineConfig = getTransferConfig();
+    const forceHttp = forceHttpByTransferRef.current.has(transferId);
     const strictP2POnly =
-      engineConfig.strictP2POnly || strictP2PByTransferRef.current.has(transferId);
+      !forceHttp && (engineConfig.strictP2POnly || strictP2PByTransferRef.current.has(transferId));
 
     try {
       // 1. Try WebRTC P2P DataChannel first (12s under Strict P2P, 3.5s fast fallback otherwise).
@@ -482,8 +486,9 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
       const isOverMemoryLimit = overallTotalSize > 300 * 1024 * 1024;
       const peerOpfsKnownFalse = webrtcManager.peerSupportsOpfs(targetDeviceId) === false;
       const shouldTryWebRTC =
-        strictP2POnly ||
-        ((!isOverMemoryLimit || !peerOpfsKnownFalse) && !webrtcManager.isWebRTCFailed(targetDeviceId));
+        !forceHttp &&
+        (strictP2POnly ||
+          ((!isOverMemoryLimit || !peerOpfsKnownFalse) && !webrtcManager.isWebRTCFailed(targetDeviceId)));
 
       if (shouldTryWebRTC) {
         try {
@@ -620,6 +625,36 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
             )
           );
           api.failTransfer(transferId, reason).catch(() => {});
+
+          // Watch briefly in case the receiver clicks "Use HTTP Relay" and WebSocket drops
+          let switchChecks = 0;
+          const switchWatcher = setInterval(async () => {
+            switchChecks++;
+            if (
+              switchChecks > 90 ||
+              activeSendingTransfersRef.current.has(transferId) ||
+              forceHttpByTransferRef.current.has(transferId) ||
+              !localFilesRef.current.has(transferId)
+            ) {
+              clearInterval(switchWatcher);
+              return;
+            }
+            try {
+              const latest = await api.getTransfer(transferId);
+              if (latest.status === 'transferring' && latest.transport === 'http' && !latest.strict_p2p) {
+                clearInterval(switchWatcher);
+                strictP2PByTransferRef.current.delete(transferId);
+                forceHttpByTransferRef.current.add(transferId);
+                activeControlRef.current.set(transferId, { paused: false, cancelled: false });
+                const f = localFilesRef.current.get(transferId);
+                if (f && f.length > 0 && !activeSendingTransfersRef.current.has(transferId)) {
+                  executeTransferSendingRef.current(transferId, f);
+                }
+              } else if (latest.status === 'cancelled' || latest.status === 'completed') {
+                clearInterval(switchWatcher);
+              }
+            } catch {}
+          }, 2000);
           return;
         }
         setTransfers((prev) =>
@@ -985,11 +1020,40 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
       }
     });
 
+    const unsubSwitchedHttp = wsClient.on('transfer_switched_http', (data) => {
+      if (!data.transfer) return;
+      if (
+        data.transfer.sender_device_id !== localDeviceId &&
+        data.transfer.receiver_device_id !== localDeviceId
+      ) {
+        return;
+      }
+      const tid = data.transfer.transfer_id;
+      strictP2PByTransferRef.current.delete(tid);
+      forceHttpByTransferRef.current.add(tid);
+      activeControlRef.current.set(tid, { paused: false, cancelled: false });
+
+      const item = normalizeTransfer(data.transfer);
+      setTransfers((prev) => {
+        const exists = prev.some((t) => t.transfer_id === tid);
+        return exists ? prev.map((t) => (t.transfer_id === tid ? item : t)) : [item, ...prev];
+      });
+
+      if (item.sender_device_id === localDeviceId && !activeSendingTransfersRef.current.has(tid)) {
+        const files = localFilesRef.current.get(tid);
+        if (files && files.length > 0) {
+          executeTransferSendingRef.current(tid, files);
+        }
+      }
+    });
+
     const unsubDeleted = wsClient.on('transfer_deleted', (data) => {
       if (data.transfer_id) {
         activeSendingTransfersRef.current.delete(data.transfer_id);
         localFilesRef.current.delete(data.transfer_id);
         activeControlRef.current.delete(data.transfer_id);
+        strictP2PByTransferRef.current.delete(data.transfer_id);
+        forceHttpByTransferRef.current.delete(data.transfer_id);
         setTransfers((prev) => prev.filter((t) => t.transfer_id !== data.transfer_id));
       }
     });
@@ -1006,6 +1070,7 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
       unsubPaused();
       unsubResumed();
       unsubCancelled();
+      unsubSwitchedHttp();
       unsubDeleted();
     };
   }, [localDeviceId, refreshTransfers, normalizeTransfer]);
@@ -1283,6 +1348,32 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
     }
   };
 
+  const switchToHttpRelay = async (transferId: string) => {
+    strictP2PByTransferRef.current.delete(transferId);
+    forceHttpByTransferRef.current.add(transferId);
+    activeControlRef.current.set(transferId, { paused: false, cancelled: false });
+
+    // Optimistic UI update while backend notifies the sender peer
+    setTransfers((prev) =>
+      prev.map((t) =>
+        t.transfer_id === transferId
+          ? { ...t, status: 'transferring', transport: 'http', strict_p2p: false, error_message: null }
+          : t
+      )
+    );
+
+    try {
+      await api.switchToHttpRelay(transferId);
+      const files = localFilesRef.current.get(transferId);
+      if (files && files.length > 0 && !activeSendingTransfersRef.current.has(transferId)) {
+        executeTransferSendingRef.current(transferId, files);
+      }
+    } catch (e) {
+      console.error('Failed to switch transfer to HTTP relay:', e);
+      refreshTransfers();
+    }
+  };
+
   return {
     transfers,
     incomingTransfer,
@@ -1294,6 +1385,7 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
     resumeTransfer,
     cancelTransfer,
     deleteTransfer,
+    switchToHttpRelay,
     refreshTransfers,
   };
 }

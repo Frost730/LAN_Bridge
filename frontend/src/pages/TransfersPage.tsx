@@ -10,6 +10,7 @@ interface TransfersPageProps {
   onResumeTransfer: (id: string) => void;
   onCancelTransfer: (id: string) => void;
   onDeleteTransfer?: (id: string) => void;
+  onSwitchToHttp?: (id: string) => void;
   onNavigateHome: () => void;
 }
 
@@ -19,6 +20,7 @@ export const TransfersPage: React.FC<TransfersPageProps> = ({
   onResumeTransfer,
   onCancelTransfer,
   onDeleteTransfer,
+  onSwitchToHttp,
   onNavigateHome,
 }) => {
   const [filter, setFilter] = useState<'all' | 'active' | 'completed'>('all');
@@ -106,6 +108,7 @@ export const TransfersPage: React.FC<TransfersPageProps> = ({
               onResume={onResumeTransfer}
               onCancel={onCancelTransfer}
               onDelete={onDeleteTransfer}
+              onSwitchToHttp={onSwitchToHttp}
             />
           ))}
         </div>

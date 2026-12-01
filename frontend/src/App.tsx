@@ -54,6 +54,7 @@ export function App() {
     resumeTransfer,
     cancelTransfer,
     deleteTransfer,
+    switchToHttpRelay,
   } = useTransfers(localDevice, handleNotification);
 
   const [currentTab, setCurrentTab] = useState<NavTab>('dashboard');
@@ -190,6 +191,7 @@ export function App() {
             onResumeTransfer={resumeTransfer}
             onCancelTransfer={cancelTransfer}
             onDeleteTransfer={deleteTransfer}
+            onSwitchToHttp={switchToHttpRelay}
             onOpenConnect={handleOpenConnect}
             onLeaveRoom={leaveRoom}
             onChatWithDevice={handleChatWithDevice}
@@ -229,6 +231,7 @@ export function App() {
             onResumeTransfer={resumeTransfer}
             onCancelTransfer={cancelTransfer}
             onDeleteTransfer={deleteTransfer}
+            onSwitchToHttp={switchToHttpRelay}
             onNavigateHome={() => setCurrentTab('dashboard')}
           />
         )}

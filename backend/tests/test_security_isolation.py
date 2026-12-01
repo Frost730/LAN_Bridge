@@ -150,3 +150,22 @@ async def test_strict_p2p_blocks_http_chunk_relay(tmp_path, monkeypatch):
             content=b"payload",
         )
         assert put_chunk.status_code == 403
+
+        # Receiver (or sender) can explicitly switch the failed transfer to HTTP Relay
+        sw = await client.post(
+            f"/api/transfers/{tid}/switch-http",
+            headers={"x-device-id": "r-p2p"},
+        )
+        assert sw.status_code == 200
+        sw_data = sw.json()
+        assert sw_data["strict_p2p"] is False
+        assert sw_data["transport"] == "http"
+        assert sw_data["status"] == "transferring"
+
+        # Now HTTP chunk upload succeeds
+        put_after = await client.put(
+            f"/api/transfers/{tid}/files/f-p2p/chunks?chunk_index=0&offset=0",
+            headers={"x-device-id": "s-p2p"},
+            content=b"x" * 100,
+        )
+        assert put_after.status_code == 200

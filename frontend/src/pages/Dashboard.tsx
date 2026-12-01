@@ -22,6 +22,7 @@ interface DashboardProps {
   onResumeTransfer: (id: string) => void;
   onCancelTransfer: (id: string) => void;
   onDeleteTransfer?: (id: string) => void;
+  onSwitchToHttp?: (id: string) => void;
   onOpenConnect: (tab?: 'room' | 'host' | 'join') => void;
   onLeaveRoom?: () => void;
   onChatWithDevice?: (device: DeviceInfo) => void;
@@ -38,6 +39,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   onResumeTransfer,
   onCancelTransfer,
   onDeleteTransfer,
+  onSwitchToHttp,
   onOpenConnect,
   onLeaveRoom,
   onChatWithDevice,
@@ -239,6 +241,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   onResume={onResumeTransfer}
                   onCancel={onCancelTransfer}
                   onDelete={onDeleteTransfer}
+                  onSwitchToHttp={onSwitchToHttp}
                 />
               ))}
             </div>

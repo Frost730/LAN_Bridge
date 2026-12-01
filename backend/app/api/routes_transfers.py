@@ -263,6 +263,26 @@ async def fail_transfer(
     })
     return session.to_dict()
 
+@router.post("/{transfer_id}/switch-http")
+async def switch_transfer_to_http(
+    transfer_id: str,
+    request: Request,
+    device_id: Optional[str] = Query(None),
+) -> Dict[str, Any]:
+    session = transfer_manager.get_transfer(transfer_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Transfer not found")
+    _authorize_transfer_participant(session, request, device_id)
+
+    if not transfer_manager.switch_to_http_relay(transfer_id):
+        raise HTTPException(status_code=400, detail="Could not switch transfer to HTTP relay")
+
+    await send_to_transfer_participants(session, {
+        "type": "transfer_switched_http",
+        "transfer": session.to_dict()
+    })
+    return session.to_dict()
+
 @router.post("/{transfer_id}/complete")
 async def complete_transfer(
     transfer_id: str,

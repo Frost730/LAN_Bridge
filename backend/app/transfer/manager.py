@@ -250,6 +250,27 @@ class TransferManager:
         self.cleanup_temp_files(session)
         return True
 
+    def switch_to_http_relay(self, transfer_id: str) -> bool:
+        session = self.get_transfer(transfer_id)
+        if not session:
+            return False
+        session.strict_p2p = False
+        session.transport = "http"
+        session.error_message = None
+        session.status = TransferState.TRANSFERRING
+        for f in session.files.values():
+            if f.status != FileTransferState.COMPLETED:
+                f.status = FileTransferState.TRANSFERRING
+                f.error_message = None
+                if not f.temp_filepath:
+                    temp_path = settings.TEMP_DIR / f"{session.transfer_id}_{f.file_id}.part"
+                    f.temp_filepath = str(temp_path)
+                if f.size == 0 and not f.final_filepath:
+                    self._finalize_empty_file(session, f)
+                elif f.size > 0 and not os.path.exists(f.temp_filepath):
+                    Path(f.temp_filepath).touch()
+        return True
+
     def delete_transfer(self, transfer_id: str) -> bool:
         session = self._transfers.pop(transfer_id, None)
         if session:

@@ -14,6 +14,7 @@ import {
   Trash2,
   ChevronDown,
   Check,
+  Globe,
 } from 'lucide-react';
 import { TransferItem } from '../types';
 import { formatBytes, formatSpeed, formatETA } from '../utils/formatters';
@@ -26,6 +27,7 @@ interface TransferCardProps {
   onResume: (transferId: string) => void;
   onCancel: (transferId: string) => void;
   onDelete?: (transferId: string) => void;
+  onSwitchToHttp?: (transferId: string) => void;
 }
 
 export const TransferCard: React.FC<TransferCardProps> = React.memo(({
@@ -34,6 +36,7 @@ export const TransferCard: React.FC<TransferCardProps> = React.memo(({
   onResume,
   onCancel,
   onDelete,
+  onSwitchToHttp,
 }) => {
   const isCompleted = transfer.status === 'completed';
   const isFailed = transfer.status === 'failed';
@@ -161,6 +164,18 @@ export const TransferCard: React.FC<TransferCardProps> = React.memo(({
               title="Cancel Transfer"
             >
               <X className="w-4 h-4" />
+            </button>
+          )}
+
+          {isFailed && onSwitchToHttp && (transfer.transport === 'webrtc' || transfer.strict_p2p) && (
+            <button
+              type="button"
+              onClick={() => onSwitchToHttp(transfer.transfer_id)}
+              className="flex items-center space-x-1.5 px-3 py-1.5 min-h-[36px] rounded-xl bg-blue-600 hover:bg-blue-500 active:scale-[0.98] text-white text-xs font-semibold shadow-sm transition-all select-none"
+              title="Retry this transfer over HTTP Relay"
+            >
+              <Globe className="w-3.5 h-3.5" />
+              <span>Use HTTP Relay</span>
             </button>
           )}
 
