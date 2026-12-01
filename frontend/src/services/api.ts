@@ -4,7 +4,6 @@ import {
   TransferItem,
   HistoryItem,
   AppSettings,
-  DiagnosticsData
 } from '../types';
 
 const BASE_URL = '';
@@ -250,10 +249,6 @@ export const api = {
     fetch(`${BASE_URL}/api/history${deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : ''}`, { method: 'DELETE' }).then((r) =>
       handleResponse<{ status: string }>(r)
     ),
-
-  // Diagnostics
-  getDiagnostics: () =>
-    fetch(`${BASE_URL}/api/diagnostics`).then((r) => handleResponse<DiagnosticsData>(r)),
 
   // Settings
   getSettings: () =>

@@ -1,7 +1,7 @@
 import React from 'react';
-import { Home, Users, ArrowLeftRight, Clock, Settings, Activity, MessageSquare } from 'lucide-react';
+import { Home, Users, ArrowLeftRight, Clock, Settings, MessageSquare } from 'lucide-react';
 
-export type NavTab = 'dashboard' | 'devices' | 'chat' | 'transfers' | 'history' | 'diagnostics' | 'settings';
+export type NavTab = 'dashboard' | 'devices' | 'chat' | 'transfers' | 'history' | 'settings';
 
 interface NavigationProps {
   currentTab: NavTab;
@@ -34,7 +34,6 @@ export const Navigation: React.FC<NavigationProps> = ({
       badgeColor: 'bg-brand-600',
     },
     { id: 'history' as NavTab, label: 'History', icon: Clock },
-    { id: 'diagnostics' as NavTab, label: 'Diagnostics', icon: Activity },
     { id: 'settings' as NavTab, label: 'Settings', icon: Settings },
   ];
 
@@ -77,7 +76,7 @@ export const Navigation: React.FC<NavigationProps> = ({
       <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xl border-t border-slate-200/80 dark:border-slate-800/80 pb-safe shadow-[0_-4px_16px_rgba(0,0,0,0.05)]">
         <div className="grid grid-cols-5 h-16 px-1">
           {navItems
-            .filter((item) => item.id !== 'diagnostics' && item.id !== 'history') // Diagnostics & History accessible on desktop / settings
+            .filter((item) => item.id !== 'history') // History accessible on desktop / settings
             .map((item) => {
               const Icon = item.icon;
               const isActive = currentTab === item.id;

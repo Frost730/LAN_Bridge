@@ -6,7 +6,6 @@ import { DevicesPage } from './pages/DevicesPage';
 import { TransfersPage } from './pages/TransfersPage';
 import { HistoryPage } from './pages/HistoryPage';
 import { ConnectPage } from './pages/ConnectPage';
-import { DiagnosticsPage } from './pages/DiagnosticsPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { ChatPage } from './pages/ChatPage';
 import { IncomingTransferModal } from './components/IncomingTransferModal';
@@ -237,8 +236,6 @@ export function App() {
         )}
 
         {currentTab === 'history' && <HistoryPage localDevice={localDevice} />}
-
-        {currentTab === 'diagnostics' && <DiagnosticsPage />}
 
         {currentTab === 'settings' && (
           <SettingsPage

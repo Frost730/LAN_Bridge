@@ -87,35 +87,6 @@ export interface AppSettings {
   theme: 'system' | 'light' | 'dark';
 }
 
-export interface NetworkInterfaceInfo {
-  name: string;
-  ip: string;
-  netmask?: string;
-  is_default: boolean;
-}
-
-export interface DiagnosticsData {
-  device_name: string;
-  hostname: string;
-  host_ip: string;
-  server_port: number;
-  interfaces: NetworkInterfaceInfo[];
-  connected_devices_count: number;
-  discovered_lan_hosts: Array<{
-    name: string;
-    ip: string;
-    port: number;
-    device_id: string;
-  }>;
-  os_name: string;
-  python_version: string;
-  app_version: string;
-  storage_total_bytes: number;
-  storage_free_bytes: number;
-  is_https: boolean;
-  is_cloud?: boolean;
-}
-
 export interface ChatMessage {
   id: string;
   sender_id: string;
