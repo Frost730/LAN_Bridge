@@ -604,6 +604,9 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
       const ctrl = activeControlRef.current.get(transferId) || { paused: false, cancelled: false };
       if (!ctrl.cancelled && !webrtcSuccess) {
         if (strictP2POnly) {
+          const reason =
+            webrtcFailureReason ||
+            'Direct P2P connection could not be established across networks (relay disabled in Settings).';
           setTransfers((prev) =>
             prev.map((t) =>
               t.transfer_id === transferId
@@ -611,14 +614,12 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
                     ...t,
                     status: 'failed',
                     speed_bps: 0,
-                    error_message:
-                      webrtcFailureReason ||
-                      'Direct P2P connection failed while Strict P2P Only is enabled (server relay blocked). Disable Strict P2P Only in Settings to allow server fallback.',
+                    error_message: reason,
                   }
                 : t
             )
           );
-          api.cancelTransfer(transferId).catch(() => {});
+          api.failTransfer(transferId, reason).catch(() => {});
           return;
         }
         setTransfers((prev) =>

@@ -22,21 +22,13 @@ export type WebRTCFileReceivedCallback = (
 ) => void;
 
 const ICE_SERVERS: RTCIceServer[] = [
-  // Fast primary STUN servers (minimizes ICE gathering delay on first share)
+  // Fast STUN servers (no dead/blackholed public TURN hosts that stall ICE gathering)
   {
     urls: [
       'stun:stun.l.google.com:19302',
+      'stun:stun1.l.google.com:19302',
       'stun:stun.cloudflare.com:3478',
     ],
-  },
-  // OpenRelay community TURN servers by Metered.ca (Free, zero-config, no card needed)
-  {
-    urls: [
-      'turn:openrelay.metered.ca:80',
-      'turn:openrelay.metered.ca:443?transport=tcp',
-    ],
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
   },
 ];
 
@@ -167,7 +159,7 @@ class WebRTCManager {
     const existing = this.dataChannels.get(targetDeviceId);
     if (existing && (existing.readyState === 'open' || existing.readyState === 'connecting')) return;
     if (this.pendingConnections.has(targetDeviceId) || this.isWebRTCFailed(targetDeviceId)) return;
-    this.connectToPeer(targetDeviceId, 5000).catch(() => {});
+    this.connectToPeer(targetDeviceId, 5000, false, false).catch(() => {});
   }
 
   public markWebRTCFailed(targetDeviceId: string): void {
@@ -336,7 +328,12 @@ class WebRTCManager {
   }
 
   // Deduplicated peer DataChannel establishment with fast fallback timeout
-  public async connectToPeer(targetDeviceId: string, timeoutMs = 3500, ignoreCooldown = false): Promise<RTCDataChannel> {
+  public async connectToPeer(
+    targetDeviceId: string,
+    timeoutMs = 3500,
+    ignoreCooldown = false,
+    recordFailure = true
+  ): Promise<RTCDataChannel> {
     const existingChannel = this.dataChannels.get(targetDeviceId);
     if (existingChannel && existingChannel.readyState === 'open') {
       return existingChannel;
@@ -381,7 +378,9 @@ class WebRTCManager {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
-          this.markWebRTCFailed(targetDeviceId);
+          if (recordFailure) {
+            this.markWebRTCFailed(targetDeviceId);
+          }
           try {
             channel.close();
             pc.close();

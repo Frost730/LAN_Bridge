@@ -244,6 +244,25 @@ async def cancel_transfer(transfer_id: str, request: Request, device_id: Optiona
     })
     return session.to_dict()
 
+@router.post("/{transfer_id}/fail")
+async def fail_transfer(
+    transfer_id: str,
+    request: Request,
+    reason: str = Query("Direct P2P connection failed"),
+    device_id: Optional[str] = Query(None),
+) -> Dict[str, Any]:
+    session = transfer_manager.get_transfer(transfer_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Transfer not found")
+    _authorize_transfer_participant(session, request, device_id)
+
+    transfer_manager.fail_transfer(transfer_id, reason=reason)
+    await send_to_transfer_participants(session, {
+        "type": "transfer_updated",
+        "transfer": session.to_dict()
+    })
+    return session.to_dict()
+
 @router.post("/{transfer_id}/complete")
 async def complete_transfer(
     transfer_id: str,

@@ -284,17 +284,5 @@ async def get_ice_servers() -> List[Dict[str, Any]]:
         except Exception:
             pass
 
-    # If no custom TURN configured, add public community OpenRelay (100% free, zero-config, no card needed)
-    if not has_custom_turn:
-        servers.append({
-            "urls": [
-                "turn:openrelay.metered.ca:80",
-                "turn:openrelay.metered.ca:443",
-                "turns:openrelay.metered.ca:443?transport=tcp",
-            ],
-            "username": "openrelayproject",
-            "credential": "openrelayproject"
-        })
-
     return servers
 

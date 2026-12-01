@@ -241,6 +241,15 @@ class TransferManager:
         self.cleanup_temp_files(session)
         return True
 
+    def fail_transfer(self, transfer_id: str, reason: str = "Transfer failed") -> bool:
+        session = self.get_transfer(transfer_id)
+        if not session:
+            return False
+        session.status = TransferState.FAILED
+        session.error_message = reason[:512] if reason else "Transfer failed"
+        self.cleanup_temp_files(session)
+        return True
+
     def delete_transfer(self, transfer_id: str) -> bool:
         session = self._transfers.pop(transfer_id, None)
         if session:

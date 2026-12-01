@@ -182,6 +182,15 @@ export const api = {
       headers: getAuthHeaders(),
     }).then((r) => handleResponse<TransferItem>(r)),
 
+  failTransfer: (transferId: string, reason: string) =>
+    fetch(
+      `${BASE_URL}/api/transfers/${transferId}/fail?reason=${encodeURIComponent(reason)}`,
+      {
+        method: 'POST',
+        headers: getAuthHeaders(),
+      }
+    ).then((r) => handleResponse<TransferItem>(r)),
+
   completeTransfer: (transferId: string, transport = 'webrtc') =>
     fetch(`${BASE_URL}/api/transfers/${transferId}/complete?transport=${transport}`, {
       method: 'POST',
