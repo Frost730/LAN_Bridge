@@ -83,7 +83,6 @@ class TransferDetailsResponse(BaseModel):
     root_name: str
     files: List[TransferFileStatus]
     is_encrypted: Optional[bool] = False
-    encryption_key: Optional[str] = None
     created_at: float
     completed_at: Optional[float] = None
     error_message: Optional[str] = None

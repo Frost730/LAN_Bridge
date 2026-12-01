@@ -104,55 +104,67 @@ class TokenManager:
             self._failed_attempts_by_ip[ip] = []
         self._failed_attempts_by_ip[ip].append(now)
 
-    def verify_pairing_code(self, code: str, ip: str) -> bool:
-        """Verifies the entered 6-digit code with rate-limiting"""
+    def verify_pairing_code_with_owner(self, code: str, ip: str) -> Tuple[bool, Optional[str]]:
+        """Atomically verifies the entered 6-digit code with rate-limiting and returns (ok, owner_device_id)."""
         if self.is_rate_limited(ip):
-            return False
+            return False, None
 
         if not self._current_pairing_code:
             self.record_failed_attempt(ip)
-            return False
+            return False, None
 
         now = time.time()
         if now > self._current_pairing_code.expires_at:
             self._current_pairing_code = None
             self.record_failed_attempt(ip)
-            return False
+            return False, None
 
         self._current_pairing_code.attempts += 1
         # Maximum 5 attempts per generated code before invalidating
         if self._current_pairing_code.attempts > 5:
             self._current_pairing_code = None
             self.record_failed_attempt(ip)
-            return False
+            return False, None
 
         # Clean spaces
         clean_code = code.replace(" ", "").strip()
         if secrets.compare_digest(clean_code, self._current_pairing_code.code):
-            self._last_verified_owner = self._current_pairing_code.owner_device_id
+            owner_id = self._current_pairing_code.owner_device_id
+            self._last_verified_owner = owner_id
             # Consume pairing code on success
             self._current_pairing_code = None
-            return True
+            return True, owner_id
 
         self._last_verified_owner = None
         self.record_failed_attempt(ip)
-        return False
+        return False, None
 
-    def verify_pairing_token(self, token: str) -> bool:
-        """Verifies a QR code pairing token"""
+    def verify_pairing_code(self, code: str, ip: str) -> bool:
+        """Verifies the entered 6-digit code with rate-limiting"""
+        ok, _ = self.verify_pairing_code_with_owner(code, ip)
+        return ok
+
+    def verify_pairing_token_with_owner(self, token: str) -> Tuple[bool, Optional[str]]:
+        """Atomically verifies a QR code pairing token and returns (ok, owner_device_id)."""
         data = self._pairing_tokens.get(token)
         if not data:
             self._last_verified_owner = None
-            return False
+            return False, None
         now = time.time()
         if now > data.expires_at or data.used:
             self._pairing_tokens.pop(token, None)
             self._last_verified_owner = None
-            return False
+            return False, None
         # Invalidate after one-time verification
         data.used = True
-        self._last_verified_owner = data.owner_device_id
-        return True
+        owner_id = data.owner_device_id
+        self._last_verified_owner = owner_id
+        return True, owner_id
+
+    def verify_pairing_token(self, token: str) -> bool:
+        """Verifies a QR code pairing token"""
+        ok, _ = self.verify_pairing_token_with_owner(token)
+        return ok
 
     def create_session(self, device_id: str, device_name: str) -> str:
         """Creates an authenticated session token for an approved device"""

@@ -3,11 +3,13 @@ export interface TransferEngineConfig {
   chunkSize: number;
   performanceMode: boolean;
   isMobile: boolean;
+  strictP2POnly: boolean;
 }
 
 export function getTransferConfig(): TransferEngineConfig {
   const isMobile = typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
   const perf = localStorage.getItem('lanbridge_performance_mode') === 'true';
+  const strictP2POnly = localStorage.getItem('lanbridge_strict_p2p') === 'true';
   const defaultConcurrency = isMobile ? '2' : '3';
   const defaultChunkSize = isMobile ? '2097152' : '4194304'; // 2MB on mobile, 4MB on desktop
 
@@ -26,5 +28,6 @@ export function getTransferConfig(): TransferEngineConfig {
     chunkSize: chunkSize,
     performanceMode: perf,
     isMobile: isMobile,
+    strictP2POnly,
   };
 }

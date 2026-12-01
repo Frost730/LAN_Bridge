@@ -37,6 +37,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     };
   });
 
+  const [strictP2POnly, setStrictP2POnly] = useState<boolean>(
+    () => localStorage.getItem('lanbridge_strict_p2p') === 'true'
+  );
   const [hostDevice, setHostDevice] = useState<DeviceInfo | null>(null);
   const [savedSuccess, setSavedSuccess] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -97,7 +100,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         device_name: (!isCloud && isHost) ? trimmedName : settings.device_name,
       };
 
-      await api.updateSettings(payload);
+      if (!isCloud && isHost) {
+        await api.updateSettings(payload);
+      }
       onThemeChange(settings.theme);
       setSavedSuccess(true);
       setTimeout(() => setSavedSuccess(false), 2500);
@@ -185,7 +190,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   End-to-End Transfer Confirmation
                 </span>
                 <span className="text-[11px] text-emerald-800/80 dark:text-emerald-300/80 block leading-relaxed">
-                  Incoming file transfers require explicit confirmation on your device before downloading. Direct P2P signaling is active and files are never stored in the cloud.
+                  Incoming transfers always require explicit approval on your device. WebRTC P2P streams files directly user-to-user (using disk-backed OPFS for large files), and HTTP relay automatically falls back only if Strict P2P is off.
                 </span>
               </div>
             </div>
@@ -207,6 +212,27 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               />
             </label>
           )}
+
+          <label className="flex items-center justify-between cursor-pointer pt-3 border-t border-slate-100 dark:border-slate-800">
+            <div className="pr-3">
+              <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 block">
+                Strict Direct P2P Only (Never Upload to Server)
+              </span>
+              <span className="text-[11px] text-slate-500 block">
+                Requires encrypted WebRTC user-to-user streaming (with disk-backed OPFS for large files) and blocks fallback to the server HTTP relay if firewalls/NATs block P2P.
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={strictP2POnly}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                setStrictP2POnly(checked);
+                localStorage.setItem('lanbridge_strict_p2p', String(checked));
+              }}
+              className="w-4 h-4 rounded text-emerald-600 focus:ring-emerald-500 shrink-0"
+            />
+          </label>
         </div>
 
         {/* Transfer & Performance */}

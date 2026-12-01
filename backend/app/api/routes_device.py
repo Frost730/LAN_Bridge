@@ -73,26 +73,29 @@ async def list_connected_devices(request: Request, device_id: Optional[str] = No
     # Get active websocket devices isolated to same Wi-Fi/network room or explicitly paired
     online_peers = ws_manager.get_online_devices(for_device_id=device_id, client_ip=client_ip)
     for peer in online_peers:
-        peer["is_trusted"] = await db.is_trusted_device(peer["device_id"])
+        peer["is_trusted"] = await db.is_trusted_device(peer["device_id"], owner_device_id=device_id)
     return online_peers
 
 @router.get("/devices/trusted")
-async def list_trusted_devices() -> List[Dict[str, Any]]:
-    return await db.get_trusted_devices()
+async def list_trusted_devices(request: Request, device_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    owner_id = device_id or request.headers.get("x-device-id")
+    return await db.get_trusted_devices(owner_device_id=owner_id)
 
 @router.post("/devices/trusted")
-async def add_trusted_device(payload: Dict[str, str]) -> Dict[str, Any]:
+async def add_trusted_device(request: Request, payload: Dict[str, str]) -> Dict[str, Any]:
     device_id = payload.get("device_id")
     device_name = payload.get("device_name", "Trusted Device")
+    owner_id = payload.get("owner_device_id") or request.headers.get("x-device-id")
     if not device_id:
         raise HTTPException(status_code=400, detail="device_id is required")
-    await db.trust_device(device_id, device_name)
+    await db.trust_device(device_id, device_name, owner_device_id=owner_id)
     await ws_manager.broadcast_peer_list()
     return {"status": "ok", "device_id": device_id, "device_name": device_name}
 
 @router.delete("/devices/trusted/{device_id}")
-async def remove_trusted_device(device_id: str) -> Dict[str, Any]:
-    await db.remove_trusted_device(device_id)
+async def remove_trusted_device(request: Request, device_id: str, owner_device_id: Optional[str] = None) -> Dict[str, Any]:
+    owner_id = owner_device_id or request.headers.get("x-device-id")
+    await db.remove_trusted_device(device_id, owner_device_id=owner_id)
     await ws_manager.broadcast_peer_list()
     return {"status": "ok", "device_id": device_id}
 
@@ -127,8 +130,13 @@ async def get_settings() -> Dict[str, Any]:
     }
 
 @router.put("/settings")
-async def update_settings(new_settings: Dict[str, Any]) -> Dict[str, Any]:
+async def update_settings(request: Request, new_settings: Dict[str, Any]) -> Dict[str, Any]:
     cloud_active = is_cloud_env()
+    if cloud_active or not is_local_request(request):
+        raise HTTPException(
+            status_code=403,
+            detail="Server-level settings can only be modified from the local host machine."
+        )
     for k, v in new_settings.items():
         if cloud_active and k in ("device_name", "server_port"):
             continue

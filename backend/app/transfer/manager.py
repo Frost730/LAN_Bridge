@@ -120,7 +120,6 @@ class TransferSession:
             "is_folder": self.is_folder,
             "root_name": self.root_name,
             "is_encrypted": self.is_encrypted,
-            "encryption_key": self.encryption_key,
             "files": [f.to_dict() for f in self.files.values()],
             "transport": self.transport,
             "created_at": self.created_at,
@@ -245,15 +244,21 @@ class TransferManager:
         return False
 
     def cleanup_stale_transfers(self, max_age_seconds: float = 300.0) -> None:
-        """Mark transfers left idle without any progress for > 5 minutes as cancelled"""
+        """Mark idle transfers cancelled and evict aged terminal sessions from memory."""
         now = time.time()
-        for t in list(self._transfers.values()):
+        eviction_age_seconds = max(3600.0, settings.AUTO_CLEANUP_HOURS * 3600.0)
+        for tid, t in list(self._transfers.items()):
             if t.status in (TransferState.TRANSFERRING, TransferState.WAITING_FOR_ACCEPTANCE):
                 # If no progress for 5 minutes since creation, mark cancelled
                 if (now - t.created_at) > max_age_seconds and t.bytes_transferred == 0:
                     t.status = TransferState.CANCELLED
                     t.error_message = "Transfer session expired or disconnected"
                     self.cleanup_temp_files(t)
+            elif t.status in (TransferState.COMPLETED, TransferState.CANCELLED, TransferState.FAILED):
+                ref_time = t.completed_at or t.created_at
+                if (now - ref_time) > eviction_age_seconds:
+                    self.cleanup_temp_files(t)
+                    self._transfers.pop(tid, None)
 
     async def complete_transfer(self, transfer_id: str, transport: str = "webrtc") -> bool:
         session = self.get_transfer(transfer_id)

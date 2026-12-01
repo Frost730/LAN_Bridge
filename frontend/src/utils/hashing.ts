@@ -33,8 +33,12 @@ export async function getActualFileSize(file: File): Promise<number> {
  */
 export async function calculateFileSHA256(
   file: File,
-  onProgress?: (progress: number) => void
+  onProgress?: (progress: number) => void,
+  skipIfLarge = false
 ): Promise<string> {
+  if (skipIfLarge) {
+    return '';
+  }
   // If browser supports crypto.subtle
   if (window.crypto && window.crypto.subtle) {
     // For files under 64MB, calculating in one pass is fast (<100ms) and memory-safe

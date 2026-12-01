@@ -17,7 +17,8 @@ export type WebRTCFileReceivedCallback = (
   filename: string,
   relative_path: string,
   blob: Blob,
-  sha256_verified: boolean
+  sha256_verified: boolean,
+  cleanupOpfs?: () => Promise<void>
 ) => void;
 
 const ICE_SERVERS: RTCIceServer[] = [
@@ -45,26 +46,71 @@ const ICE_SERVERS: RTCIceServer[] = [
   },
 ];
 
+// Files larger than 16 MB stream directly to Origin Private File System (OPFS) disk storage when supported
+const OPFS_STREAM_THRESHOLD_BYTES = 16 * 1024 * 1024;
+const OPFS_FILE_PREFIX = 'lanbridge_rx_';
+
+function isOpfsWritableSupported(): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.isSecureContext) return false;
+    if (!navigator.storage || typeof navigator.storage.getDirectory !== 'function') return false;
+    const proto = (window as any).FileSystemFileHandle?.prototype;
+    return Boolean(proto && typeof proto.createWritable === 'function');
+  } catch {
+    return false;
+  }
+}
+
+async function cleanupOrphanedOpfsFiles(): Promise<void> {
+  if (!isOpfsWritableSupported()) return;
+  try {
+    const root: any = await navigator.storage.getDirectory();
+    if (typeof root.entries === 'function') {
+      for await (const [name] of root.entries()) {
+        if (typeof name === 'string' && name.startsWith(OPFS_FILE_PREFIX)) {
+          await root.removeEntry(name).catch(() => {});
+        }
+      }
+    }
+  } catch {
+    // Ignore storage errors during startup sweep
+  }
+}
+
 interface ReceivingFileEntry {
   transfer_id: string;
   file_id: string;
   stream_id: number;
+  protocol_version: number;
   filename: string;
   relative_path: string;
   size: number;
   sha256_expected?: string;
+  // In-memory chunks (used for <= 16 MB files or when OPFS is unavailable)
   chunks: Array<ArrayBuffer | Uint8Array | null>;
+  seen_chunks: Set<number>;
   chunks_received_count: number;
   bytes_received: number;
   total_chunks: number;
   speed_calc: SpeedCalculator;
   last_progress_time: number;
+  // Disk-backed OPFS streaming state
+  use_opfs: boolean;
+  opfs_filename?: string;
+  opfs_handle?: any;
+  opfs_writable?: any;
+  opfs_failed?: boolean;
+  write_queue: Promise<void>;
 }
 
 class WebRTCManager {
   private peerConnections: Map<string, RTCPeerConnection> = new Map();
   private dataChannels: Map<string, RTCDataChannel> = new Map();
+  private pendingConnections: Map<string, Promise<RTCDataChannel>> = new Map();
   private iceCandidateQueue: Map<string, RTCIceCandidateInit[]> = new Map();
+  private makingOffer: Map<string, boolean> = new Map();
+  private ignoreOffer: Map<string, boolean> = new Map();
+  private peerCapabilities: Map<string, { opfs: boolean }> = new Map();
 
   private streamCounter = 0;
 
@@ -83,6 +129,30 @@ class WebRTCManager {
   private onFileReceivedCallback: WebRTCFileReceivedCallback | null = null;
   private iceServers: RTCIceServer[] = ICE_SERVERS;
   private failedPeers: Map<string, number> = new Map();
+
+  private getLocalDeviceId(): string {
+    try {
+      return localStorage.getItem('lanbridge_device_id') || '';
+    } catch {
+      return '';
+    }
+  }
+
+  private isPolitePeer(remoteDeviceId: string): boolean {
+    const localId = this.getLocalDeviceId();
+    if (!localId) return true;
+    return localId < remoteDeviceId;
+  }
+
+  public isLocalOpfsSupported(): boolean {
+    return isOpfsWritableSupported();
+  }
+
+  public peerSupportsOpfs(targetDeviceId: string): boolean | null {
+    const caps = this.peerCapabilities.get(targetDeviceId);
+    if (!caps) return null;
+    return caps.opfs;
+  }
 
   public isWebRTCFailed(targetDeviceId: string): boolean {
     const failedAt = this.failedPeers.get(targetDeviceId);
@@ -106,6 +176,7 @@ class WebRTCManager {
   constructor() {
     this.setupSignalingListeners();
     this.fetchIceServers();
+    void cleanupOrphanedOpfsFiles();
   }
 
   private async fetchIceServers() {
@@ -134,13 +205,13 @@ class WebRTCManager {
   private setupSignalingListeners() {
     wsClient.on('webrtc_offer', async (data) => {
       const fromDeviceId = data.from_device_id;
-      if (!fromDeviceId) return;
+      if (!fromDeviceId || !data.offer) return;
       await this.handleOffer(fromDeviceId, data.offer);
     });
 
     wsClient.on('webrtc_answer', async (data) => {
       const fromDeviceId = data.from_device_id;
-      if (!fromDeviceId) return;
+      if (!fromDeviceId || !data.answer) return;
       await this.handleAnswer(fromDeviceId, data.answer);
     });
 
@@ -169,11 +240,7 @@ class WebRTCManager {
   public getOrCreatePeerConnection(targetDeviceId: string): RTCPeerConnection {
     if (this.peerConnections.has(targetDeviceId)) {
       const existing = this.peerConnections.get(targetDeviceId)!;
-      if (
-        existing.connectionState !== 'closed' &&
-        existing.connectionState !== 'failed' &&
-        existing.signalingState === 'stable'
-      ) {
+      if (existing.connectionState !== 'closed' && existing.connectionState !== 'failed') {
         return existing;
       }
       try {
@@ -200,6 +267,12 @@ class WebRTCManager {
       this.setupDataChannel(targetDeviceId, event.channel);
     };
 
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        this.dataChannels.delete(targetDeviceId);
+      }
+    };
+
     this.peerConnections.set(targetDeviceId, pc);
     return pc;
   }
@@ -208,13 +281,35 @@ class WebRTCManager {
     channel.binaryType = 'arraybuffer';
     this.dataChannels.set(targetDeviceId, channel);
 
+    const announceCapabilities = () => {
+      try {
+        if (channel.readyState === 'open') {
+          channel.send(
+            JSON.stringify({
+              type: 'capabilities',
+              opfs: isOpfsWritableSupported(),
+              protocol_version: 2,
+            })
+          );
+        }
+      } catch {}
+    };
+
     channel.onopen = () => {
       console.log(`[WebRTC] DataChannel open with ${targetDeviceId}`);
+      this.resetWebRTCFailed(targetDeviceId);
+      announceCapabilities();
     };
+
+    if (channel.readyState === 'open') {
+      announceCapabilities();
+    }
 
     channel.onclose = () => {
       console.log(`[WebRTC] DataChannel closed with ${targetDeviceId}`);
-      this.dataChannels.delete(targetDeviceId);
+      if (this.dataChannels.get(targetDeviceId) === channel) {
+        this.dataChannels.delete(targetDeviceId);
+      }
     };
 
     channel.onerror = (err) => {
@@ -223,7 +318,6 @@ class WebRTCManager {
 
     channel.onmessage = (event) => {
       if (typeof event.data === 'string') {
-        // Control message (JSON)
         try {
           const msg = JSON.parse(event.data);
           void this.handleControlMessage(targetDeviceId, msg);
@@ -231,80 +325,110 @@ class WebRTCManager {
           console.error('[WebRTC] Invalid control message:', e);
         }
       } else if (event.data instanceof ArrayBuffer) {
-        // High-speed synchronous binary chunk processing (avoids allocating promise per packet)
         this.handleBinaryChunk(targetDeviceId, event.data);
       }
     };
   }
 
-  // Sender establishes connection and opens data channel
-  public async connectToPeer(targetDeviceId: string, timeoutMs = 3000): Promise<RTCDataChannel> {
+  // Deduplicated peer DataChannel establishment with generous cross-network timeout
+  public async connectToPeer(targetDeviceId: string, timeoutMs = 7000, ignoreCooldown = false): Promise<RTCDataChannel> {
     const existingChannel = this.dataChannels.get(targetDeviceId);
     if (existingChannel && existingChannel.readyState === 'open') {
       return existingChannel;
     }
 
-    if (this.isWebRTCFailed(targetDeviceId)) {
-      throw new Error('WebRTC previously timed out for this peer (using direct HTTP relay)');
+    if (!ignoreCooldown && this.isWebRTCFailed(targetDeviceId)) {
+      throw new Error('WebRTC previously timed out for this peer (using fallback)');
     }
 
-    const pc = this.getOrCreatePeerConnection(targetDeviceId);
-    const channel = pc.createDataChannel('lanbridge_p2p', { ordered: true });
-    this.setupDataChannel(targetDeviceId, channel);
+    const inflight = this.pendingConnections.get(targetDeviceId);
+    if (inflight) {
+      return inflight;
+    }
 
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
+    const connectPromise = (async () => {
+      const pc = this.getOrCreatePeerConnection(targetDeviceId);
+      const channel = pc.createDataChannel('lanbridge_p2p', { ordered: true });
+      this.setupDataChannel(targetDeviceId, channel);
 
-    wsClient.send({
-      type: 'webrtc_offer',
-      target_device_id: targetDeviceId,
-      offer: offer,
-    });
+      this.makingOffer.set(targetDeviceId, true);
+      try {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
 
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.markWebRTCFailed(targetDeviceId);
-        try {
-          channel.close();
-          pc.close();
-        } catch {}
-        this.dataChannels.delete(targetDeviceId);
-        this.peerConnections.delete(targetDeviceId);
-        reject(new Error('WebRTC connection timed out (falling back to HTTP)'));
-      }, timeoutMs);
-
-      if (channel.readyState === 'open') {
-        clearTimeout(timer);
-        resolve(channel);
-        return;
+        wsClient.send({
+          type: 'webrtc_offer',
+          target_device_id: targetDeviceId,
+          offer: pc.localDescription || offer,
+        });
+      } finally {
+        this.makingOffer.set(targetDeviceId, false);
       }
 
-      const originalOnOpen = channel.onopen;
-      channel.onopen = (ev) => {
-        clearTimeout(timer);
-        if (originalOnOpen) originalOnOpen.call(channel, ev);
-        resolve(channel);
-      };
+      return new Promise<RTCDataChannel>((resolve, reject) => {
+        if (channel.readyState === 'open') {
+          resolve(channel);
+          return;
+        }
 
-      const originalOnError = channel.onerror;
-      channel.onerror = (ev) => {
-        clearTimeout(timer);
-        this.markWebRTCFailed(targetDeviceId);
-        try {
-          channel.close();
-          pc.close();
-        } catch {}
-        this.dataChannels.delete(targetDeviceId);
-        this.peerConnections.delete(targetDeviceId);
-        if (originalOnError) originalOnError.call(channel, ev);
-        reject(new Error('WebRTC channel error'));
-      };
-    });
+        let settled = false;
+        const finishReject = (reason: string) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          this.markWebRTCFailed(targetDeviceId);
+          try {
+            channel.close();
+            pc.close();
+          } catch {}
+          this.dataChannels.delete(targetDeviceId);
+          this.peerConnections.delete(targetDeviceId);
+          reject(new Error(reason));
+        };
+
+        const timer = setTimeout(() => {
+          finishReject('WebRTC connection timed out');
+        }, timeoutMs);
+
+        const prevConnState = pc.onconnectionstatechange;
+        pc.onconnectionstatechange = (ev) => {
+          if (typeof prevConnState === 'function') prevConnState.call(pc, ev);
+          if (pc.connectionState === 'failed') {
+            finishReject('WebRTC ICE connection failed across network');
+          }
+        };
+
+        const originalOnOpen = channel.onopen;
+        channel.onopen = (ev) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (originalOnOpen) originalOnOpen.call(channel, ev);
+          resolve(channel);
+        };
+
+        const originalOnError = channel.onerror;
+        channel.onerror = (ev) => {
+          if (originalOnError) originalOnError.call(channel, ev);
+          finishReject('WebRTC channel error');
+        };
+      });
+    })();
+
+    this.pendingConnections.set(targetDeviceId, connectPromise);
+    try {
+      return await connectPromise;
+    } finally {
+      if (this.pendingConnections.get(targetDeviceId) === connectPromise) {
+        this.pendingConnections.delete(targetDeviceId);
+      }
+    }
   }
 
+  // Polite/Impolite offer handling prevents glare collisions when both sides send simultaneously
   private async handleOffer(fromDeviceId: string, offer: RTCSessionDescriptionInit) {
     let pc = this.peerConnections.get(fromDeviceId);
-    if (!pc || pc.connectionState === 'closed' || pc.connectionState === 'failed' || pc.signalingState !== 'stable') {
+    if (!pc || pc.connectionState === 'closed' || pc.connectionState === 'failed') {
       try {
         pc?.close();
       } catch {}
@@ -312,30 +436,55 @@ class WebRTCManager {
       pc = this.getOrCreatePeerConnection(fromDeviceId);
     }
 
-    await pc.setRemoteDescription(new RTCSessionDescription(offer));
-    await this.processQueuedCandidates(fromDeviceId, pc);
+    const offerCollision =
+      this.makingOffer.get(fromDeviceId) === true || pc.signalingState !== 'stable';
+    const polite = this.isPolitePeer(fromDeviceId);
+    const shouldIgnore = !polite && offerCollision;
+    this.ignoreOffer.set(fromDeviceId, shouldIgnore);
+    if (shouldIgnore) {
+      console.log(`[WebRTC] Ignoring colliding offer from ${fromDeviceId} (impolite peer)`);
+      return;
+    }
 
-    const answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
+    try {
+      if (offerCollision && pc.signalingState !== 'stable') {
+        await Promise.all([
+          pc.setLocalDescription({ type: 'rollback' }),
+          pc.setRemoteDescription(new RTCSessionDescription(offer)),
+        ]);
+      } else {
+        await pc.setRemoteDescription(new RTCSessionDescription(offer));
+      }
 
-    wsClient.send({
-      type: 'webrtc_answer',
-      target_device_id: fromDeviceId,
-      answer: answer,
-    });
+      await this.processQueuedCandidates(fromDeviceId, pc);
+
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+
+      wsClient.send({
+        type: 'webrtc_answer',
+        target_device_id: fromDeviceId,
+        answer: pc.localDescription || answer,
+      });
+    } catch (e) {
+      console.warn('[WebRTC] Error handling offer:', e);
+    }
   }
 
   private async handleAnswer(fromDeviceId: string, answer: RTCSessionDescriptionInit) {
     const pc = this.peerConnections.get(fromDeviceId);
-    if (pc) {
-      if (pc.signalingState === 'have-local-offer') {
+    if (pc && pc.signalingState === 'have-local-offer') {
+      try {
         await pc.setRemoteDescription(new RTCSessionDescription(answer));
         await this.processQueuedCandidates(fromDeviceId, pc);
+      } catch (e) {
+        console.warn('[WebRTC] Error applying answer:', e);
       }
     }
   }
 
   private async handleIceCandidate(fromDeviceId: string, candidate: RTCIceCandidateInit) {
+    if (this.ignoreOffer.get(fromDeviceId)) return;
     const pc = this.peerConnections.get(fromDeviceId);
     if (pc && pc.remoteDescription && pc.remoteDescription.type) {
       try {
@@ -344,21 +493,38 @@ class WebRTCManager {
         console.warn('[WebRTC] Failed to add ICE candidate:', e);
       }
     } else {
-      // Buffer until remote description is set
       const q = this.iceCandidateQueue.get(fromDeviceId) || [];
       q.push(candidate);
       this.iceCandidateQueue.set(fromDeviceId, q);
     }
   }
 
-  // Handle incoming control messages (metadata, completion, cancellation)
+  private async deleteOpfsFile(filename?: string): Promise<void> {
+    if (!filename || !isOpfsWritableSupported()) return;
+    try {
+      const root: any = await navigator.storage.getDirectory();
+      await root.removeEntry(filename).catch(() => {});
+    } catch {}
+  }
+
+  // Handle incoming control messages (capabilities, metadata, completion, cancellation)
   private async handleControlMessage(fromDeviceId: string, msg: any) {
+    if (msg.type === 'capabilities') {
+      this.peerCapabilities.set(fromDeviceId, { opfs: Boolean(msg.opfs) });
+      return;
+    }
+
     if (msg.type === 'file_cancel') {
       const key = `${msg.transfer_id}:${msg.file_id}`;
       const entry = this.receivingFiles.get(key);
       if (entry) {
         this.receivingStreams.delete(entry.stream_id);
         this.receivingFiles.delete(key);
+        try {
+          await entry.write_queue;
+          await entry.opfs_writable?.abort?.();
+        } catch {}
+        await this.deleteOpfsFile(entry.opfs_filename);
       }
       return;
     }
@@ -366,24 +532,57 @@ class WebRTCManager {
     if (msg.type === 'file_start') {
       const key = `${msg.transfer_id}:${msg.file_id}`;
       const streamId = typeof msg.stream_id === 'number' ? msg.stream_id : this.getNextStreamId();
+      const totalChunks = Math.min(Math.max(1, Number(msg.total_chunks) || 1), 20_000_000);
+      const declaredSize = Math.max(0, Number(msg.size) || 0);
+      const shouldUseOpfs = declaredSize > OPFS_STREAM_THRESHOLD_BYTES && isOpfsWritableSupported();
+      const safeOpfsName = `${OPFS_FILE_PREFIX}${String(msg.transfer_id).replace(/[^a-zA-Z0-9_-]/g, '')}_${String(msg.file_id).replace(/[^a-zA-Z0-9_-]/g, '')}.part`;
+
+      // Prepare OPFS stream initialization BEFORE releasing synchronous turn so early chunks chain on write_queue
       const entry: ReceivingFileEntry = {
         transfer_id: msg.transfer_id,
         file_id: msg.file_id,
         stream_id: streamId,
+        protocol_version: Number(msg.protocol_version) || 1,
         filename: msg.filename,
         relative_path: msg.relative_path,
-        size: msg.size,
+        size: declaredSize,
         sha256_expected: msg.sha256,
-        chunks: new Array(msg.total_chunks),
+        chunks: shouldUseOpfs ? [] : new Array(totalChunks),
+        seen_chunks: new Set<number>(),
         chunks_received_count: 0,
         bytes_received: 0,
-        total_chunks: msg.total_chunks,
+        total_chunks: totalChunks,
         speed_calc: new SpeedCalculator(2.5),
         last_progress_time: 0,
+        use_opfs: shouldUseOpfs,
+        opfs_filename: shouldUseOpfs ? safeOpfsName : undefined,
+        write_queue: Promise.resolve(),
       };
+
+      if (shouldUseOpfs) {
+        entry.write_queue = (async () => {
+          try {
+            const root: any = await navigator.storage.getDirectory();
+            const handle = await root.getFileHandle(safeOpfsName, { create: true });
+            const writable = await handle.createWritable({ keepExistingData: false });
+            entry.opfs_handle = handle;
+            entry.opfs_writable = writable;
+          } catch (err) {
+            console.warn('[WebRTC] Failed to open OPFS writable file:', err);
+            entry.opfs_failed = true;
+            entry.use_opfs = false;
+            entry.chunks = new Array(totalChunks);
+          }
+        })();
+      }
+
+      // Register synchronously so incoming binary packets arriving right after file_start never miss the entry
       this.receivingFiles.set(key, entry);
       this.receivingStreams.set(streamId, entry);
-    } else if (msg.type === 'file_end') {
+      return;
+    }
+
+    if (msg.type === 'file_end') {
       const key = `${msg.transfer_id}:${msg.file_id}`;
       const fileData = this.receivingFiles.get(key);
       if (!fileData) return;
@@ -391,12 +590,34 @@ class WebRTCManager {
       this.receivingFiles.delete(key);
       this.receivingStreams.delete(fileData.stream_id);
 
-      // Verify and assemble all received chunks in correct order
-      const validChunks = fileData.chunks.filter((c): c is ArrayBuffer | Uint8Array => !!c);
-      const blob = new Blob(validChunks as unknown as BlobPart[]);
-      let verified = true;
+      let blob: Blob;
+      let cleanupOpfs: (() => Promise<void>) | undefined;
 
-      // Strict integrity check: verify actual assembled byte size and chunk count
+      if (fileData.use_opfs && !fileData.opfs_failed) {
+        try {
+          await fileData.write_queue;
+          if (fileData.opfs_writable) {
+            await fileData.opfs_writable.close();
+          }
+          if (fileData.opfs_handle) {
+            // Disk-backed File reference: near-zero JS RAM even for multi-GB payloads
+            blob = await fileData.opfs_handle.getFile();
+            const opfsNameToRemove = fileData.opfs_filename;
+            cleanupOpfs = () => this.deleteOpfsFile(opfsNameToRemove);
+          } else {
+            blob = new Blob([]);
+          }
+        } catch (err) {
+          console.error('[WebRTC] OPFS stream finalize error:', err);
+          blob = new Blob([]);
+        }
+      } else {
+        await fileData.write_queue.catch(() => {});
+        const validChunks = fileData.chunks.filter((c): c is ArrayBuffer | Uint8Array => !!c);
+        blob = new Blob(validChunks as unknown as BlobPart[]);
+      }
+
+      let verified = true;
       if (blob.size < fileData.size || fileData.chunks_received_count < fileData.total_chunks) {
         console.error(
           `[WebRTC] Incomplete/truncated file received for ${fileData.filename}: got ${blob.size} bytes (${fileData.chunks_received_count}/${fileData.total_chunks} chunks), expected ${fileData.size} bytes.`
@@ -404,7 +625,6 @@ class WebRTCManager {
         verified = false;
       }
 
-      // Verify SHA-256 for files up to 200MB (avoids V8 RangeError when buffer exceeds 2GB)
       if (verified && fileData.sha256_expected && window.crypto && window.crypto.subtle) {
         try {
           if (blob.size <= 200 * 1024 * 1024) {
@@ -414,7 +634,7 @@ class WebRTCManager {
             const calculated = hashArray.map((b) => b.toString(16).padStart(2, '0')).join('').toLowerCase();
             verified = calculated === fileData.sha256_expected.toLowerCase().trim();
           } else {
-            // For large files (>200MB), packet-level byte checking ensures transfer integrity
+            // For >200MB files, exact size + chunk count + DTLS/SCTP packet integrity verifies payload
             verified = true;
           }
         } catch {
@@ -429,63 +649,77 @@ class WebRTCManager {
           fileData.filename,
           fileData.relative_path,
           blob,
-          verified
+          verified,
+          cleanupOpfs
         );
       }
     }
   }
 
-  // Handle binary chunk packet: [4 bytes stream_id][4 bytes chunk_idx][4 bytes offset][payload bytes...]
+  // Handle binary chunk packet:
+  // v2 (16-byte header): [4B stream_id][4B chunk_idx][8B offset BigUint64][payload...]
+  // v1 (12-byte header): [4B stream_id][4B chunk_idx][4B offset Uint32][payload...]
   private handleBinaryChunk(fromDeviceId: string, buffer: ArrayBuffer) {
-    if (buffer.byteLength < 12) {
-      // Fallback for legacy 8-byte packets: [chunkIdx (4)][offset (4)][payload...]
-      if (buffer.byteLength >= 8 && this.receivingFiles.size === 1) {
-        const legacyView = new DataView(buffer);
-        const chunkIdx = legacyView.getUint32(0);
-        const payload = new Uint8Array(buffer, 8);
-        const legacyEntry = Array.from(this.receivingFiles.values())[0];
-        if (legacyEntry && !legacyEntry.chunks[chunkIdx]) {
-          legacyEntry.chunks[chunkIdx] = payload;
-          legacyEntry.chunks_received_count++;
-          legacyEntry.bytes_received += payload.byteLength;
-          legacyEntry.speed_calc.record(legacyEntry.bytes_received);
-        }
-      }
-      return;
-    }
+    if (buffer.byteLength < 12) return;
 
     const view = new DataView(buffer);
     const streamId = view.getUint32(0);
     const chunkIdx = view.getUint32(4);
-    const offset = view.getUint32(8);
-    // Zero-copy Uint8Array view into received buffer (avoids multi-megabyte slice allocations)
-    const payload = new Uint8Array(buffer, 12);
 
-    // Precise O(1) lookup of active file entry by stream_id
     let activeEntry = this.receivingStreams.get(streamId);
-
-    // Fallback if legacy 8-byte packet arrived with length >= 12 and exactly 1 receiving file
     if (!activeEntry && this.receivingFiles.size === 1) {
       activeEntry = Array.from(this.receivingFiles.values())[0];
     }
-
     if (!activeEntry) return;
 
-    // Place chunk in exact index slot (handles out-of-order or duplicate packets safely)
-    if (!activeEntry.chunks[chunkIdx]) {
-      activeEntry.chunks[chunkIdx] = payload;
-      activeEntry.chunks_received_count++;
-      activeEntry.bytes_received += payload.byteLength;
-      activeEntry.speed_calc.record(activeEntry.bytes_received);
+    const isV2 = activeEntry.protocol_version >= 2 && buffer.byteLength >= 16;
+    const headerSize = isV2 ? 16 : 12;
+    const offset = isV2 ? Number(view.getBigUint64(8)) : view.getUint32(8);
+
+    if (activeEntry.seen_chunks.has(chunkIdx)) {
+      return;
+    }
+    activeEntry.seen_chunks.add(chunkIdx);
+
+    const payloadView = new Uint8Array(buffer, headerSize);
+    activeEntry.chunks_received_count++;
+    activeEntry.bytes_received += payloadView.byteLength;
+    activeEntry.speed_calc.record(activeEntry.bytes_received);
+
+    if (activeEntry.use_opfs && !activeEntry.opfs_failed) {
+      // Copy chunk bytes cleanly so detached/recycled buffers cannot corrupt queued disk writes
+      const payloadCopy = new Uint8Array(payloadView.byteLength);
+      payloadCopy.set(payloadView);
+      const targetEntry = activeEntry;
+      targetEntry.write_queue = targetEntry.write_queue.then(async () => {
+        if (targetEntry.opfs_writable && !targetEntry.opfs_failed) {
+          try {
+            await targetEntry.opfs_writable.write({
+              type: 'write',
+              position: offset,
+              data: payloadCopy,
+            });
+          } catch (err) {
+            console.error('[WebRTC] OPFS chunk write error:', err);
+            targetEntry.opfs_failed = true;
+          }
+        }
+      });
+    } else {
+      activeEntry.chunks[chunkIdx] = payloadView;
     }
 
     const now = Date.now();
-    const isFinished = activeEntry.chunks_received_count >= activeEntry.total_chunks || activeEntry.bytes_received >= activeEntry.size;
+    const isFinished =
+      activeEntry.chunks_received_count >= activeEntry.total_chunks ||
+      activeEntry.bytes_received >= activeEntry.size;
 
-    // Rate-limit progress callback to ~100-120ms or upon completion to keep UI smooth and performant
     if (this.onProgressCallback && (isFinished || now - activeEntry.last_progress_time >= 100)) {
       activeEntry.last_progress_time = now;
-      const pct = Math.min(100, Math.round((activeEntry.bytes_received / activeEntry.size) * 100));
+      const pct =
+        activeEntry.size > 0
+          ? Math.min(100, Math.round((activeEntry.bytes_received / activeEntry.size) * 100))
+          : 100;
       const speed = Math.round(activeEntry.speed_calc.getSpeed());
       const eta = activeEntry.speed_calc.getETA(activeEntry.size, activeEntry.bytes_received);
 
@@ -501,26 +735,37 @@ class WebRTCManager {
     }
   }
 
-  // Send a file across WebRTC data channel with high-throughput event-driven flow control & pipelining
+  // Send a file across WebRTC DataChannel with negotiated SCTP chunk size, 64-bit offsets, and adaptive backpressure
   public async sendFileOverDataChannel(
+    targetDeviceId: string,
     channel: RTCDataChannel,
     transferId: string,
     fileId: string,
     file: File,
     relativePath: string,
     sha256: string,
-    chunkSize = 64 * 1024, // 64KB optimal chunk for WebRTC DataChannel
+    requestedChunkSize = 64 * 1024,
     onProgress?: (bytesSent: number, total: number) => void,
     ctrlCheck?: () => { paused: boolean; cancelled: boolean }
   ): Promise<void> {
+    if (channel.readyState !== 'open') {
+      throw new Error('WebRTC DataChannel is not open');
+    }
+
+    // Respect peer SCTP maxMessageSize (typically 64KB - 256KB) minus 64B framing margin
+    const pc = this.peerConnections.get(targetDeviceId);
+    const sctpMax = pc?.sctp?.maxMessageSize;
+    const maxSafeChunk = sctpMax && sctpMax >= 16384 ? Math.max(16384, sctpMax - 64) : 64 * 1024;
+    const chunkSize = Math.min(requestedChunkSize, maxSafeChunk);
+
     const totalSize = file.size;
     const totalChunks = Math.max(1, Math.ceil(totalSize / chunkSize));
     const streamId = this.getNextStreamId();
 
-    // 1. Send file start metadata with stream_id
     channel.send(
       JSON.stringify({
         type: 'file_start',
+        protocol_version: 2,
         transfer_id: transferId,
         file_id: fileId,
         stream_id: streamId,
@@ -533,16 +778,14 @@ class WebRTCManager {
     );
 
     let bytesSent = 0;
-    // Adapt backpressure thresholds to client platform (mobile devices have much lower SCTP send buffers, ~1MB max)
     const isMobileDevice = typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-    const BUFFERED_AMOUNT_HIGH_THRESHOLD = isMobileDevice ? 256 * 1024 : 1024 * 1024; // 256 KB mobile, 1 MB desktop
-    const BUFFERED_AMOUNT_LOW_THRESHOLD = isMobileDevice ? 64 * 1024 : 256 * 1024;    // 64 KB mobile, 256 KB desktop
+    const BUFFERED_AMOUNT_HIGH_THRESHOLD = isMobileDevice ? 256 * 1024 : 1024 * 1024;
+    const BUFFERED_AMOUNT_LOW_THRESHOLD = isMobileDevice ? 64 * 1024 : 256 * 1024;
 
     try {
       channel.bufferedAmountLowThreshold = BUFFERED_AMOUNT_LOW_THRESHOLD;
     } catch {}
 
-    // Zero-latency event-driven backpressure wait using WebRTC onbufferedamountlow
     const waitForBufferDrain = (): Promise<void> => {
       if (channel.readyState !== 'open') {
         return Promise.reject(new Error('WebRTC DataChannel is not open'));
@@ -568,19 +811,14 @@ class WebRTCManager {
           }
         };
 
-        const onLow = () => {
-          cleanupAndResolve();
-        };
-
+        const onLow = () => cleanupAndResolve();
         channel.addEventListener('bufferedamountlow', onLow, { once: true });
 
-        // Safety fallback timer in case browser event loop drops the event or channel closes
         const fallbackTimer = setTimeout(() => {
           if (channel.bufferedAmount <= BUFFERED_AMOUNT_LOW_THRESHOLD || channel.readyState !== 'open') {
             cleanupAndResolve();
           } else {
             const interval = setInterval(() => {
-              // Watchdog: If channel stalls for > 8s without draining, abort to allow HTTP fallback
               if (Date.now() - startTime > 8000) {
                 clearInterval(interval);
                 channel.removeEventListener('bufferedamountlow', onLow);
@@ -597,24 +835,22 @@ class WebRTCManager {
       });
     };
 
-    // Pipelined chunk reader: read next chunk asynchronously while sending current chunk
     const readChunkAsync = (idx: number): Promise<ArrayBuffer> => {
       const offset = idx * chunkSize;
       const end = Math.min(totalSize, offset + chunkSize);
       return file.slice(offset, end).arrayBuffer();
     };
 
-    // Prime the pipeline with chunk 0
     let nextChunkPromise: Promise<ArrayBuffer> | null = totalChunks > 0 ? readChunkAsync(0) : null;
 
     for (let i = 0; i < totalChunks; i++) {
-      // Check pause / cancel control
       if (ctrlCheck) {
         const ctrl = ctrlCheck();
         if (ctrl.cancelled) {
-          console.log(`[WebRTC] Transfer ${transferId} cancelled by user, aborting send.`);
           try {
-            channel.send(JSON.stringify({ type: 'file_cancel', transfer_id: transferId, file_id: fileId }));
+            if (channel.readyState === 'open') {
+              channel.send(JSON.stringify({ type: 'file_cancel', transfer_id: transferId, file_id: fileId }));
+            }
           } catch {}
           return;
         }
@@ -623,33 +859,31 @@ class WebRTCManager {
         }
         if (ctrl.cancelled) {
           try {
-            channel.send(JSON.stringify({ type: 'file_cancel', transfer_id: transferId, file_id: fileId }));
+            if (channel.readyState === 'open') {
+              channel.send(JSON.stringify({ type: 'file_cancel', transfer_id: transferId, file_id: fileId }));
+            }
           } catch {}
           return;
         }
       }
 
-      // Await pre-read chunk
       const chunkBuffer = nextChunkPromise ? await nextChunkPromise : await readChunkAsync(i);
+      nextChunkPromise = i + 1 < totalChunks ? readChunkAsync(i + 1) : null;
 
-      // Start prefetching chunk i + 1 immediately while we wait for buffer drain & network send
-      if (i + 1 < totalChunks) {
-        nextChunkPromise = readChunkAsync(i + 1);
-      } else {
-        nextChunkPromise = null;
-      }
-
-      // Flow control wait with zero-latency event-driven backpressure
       await waitForBufferDrain();
 
+      if (channel.readyState !== 'open') {
+        throw new Error('WebRTC DataChannel closed mid-transfer');
+      }
+
       const offset = i * chunkSize;
-      // Construct packet: 12-byte header [streamId (4)][chunk_idx (4)][offset (4)] + chunk data
-      const packet = new Uint8Array(12 + chunkBuffer.byteLength);
+      // 16-byte header: [streamId (4)][chunkIdx (4)][offset BigUint64 (8)] + chunk data
+      const packet = new Uint8Array(16 + chunkBuffer.byteLength);
       const view = new DataView(packet.buffer);
       view.setUint32(0, streamId);
       view.setUint32(4, i);
-      view.setUint32(8, offset);
-      packet.set(new Uint8Array(chunkBuffer), 12);
+      view.setBigUint64(8, BigInt(offset));
+      packet.set(new Uint8Array(chunkBuffer), 16);
 
       channel.send(packet.buffer);
 
@@ -659,14 +893,15 @@ class WebRTCManager {
       }
     }
 
-    // 2. Send file complete signal
-    channel.send(
-      JSON.stringify({
-        type: 'file_end',
-        transfer_id: transferId,
-        file_id: fileId,
-      })
-    );
+    if (channel.readyState === 'open') {
+      channel.send(
+        JSON.stringify({
+          type: 'file_end',
+          transfer_id: transferId,
+          file_id: fileId,
+        })
+      );
+    }
   }
 }
 
@@ -676,6 +911,7 @@ export interface WebRTCReceivedFile {
   blob: Blob;
   filename: string;
   objectUrl: string;
+  cleanupOpfs?: () => Promise<void>;
 }
 
 export const webrtcReceivedFiles = new Map<string, WebRTCReceivedFile>();

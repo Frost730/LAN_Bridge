@@ -9,6 +9,17 @@ import {
 
 const BASE_URL = '';
 
+function getAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const headers: Record<string, string> = { ...extra };
+  try {
+    const deviceId = localStorage.getItem('lanbridge_device_id');
+    if (deviceId) headers['X-Device-Id'] = deviceId;
+    const token = localStorage.getItem('lanbridge_session_token');
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+  } catch {}
+  return headers;
+}
+
 async function handleResponse<T>(res: Response): Promise<T> {
   if (!res.ok) {
     const errorBody = await res.json().catch(() => ({ detail: res.statusText }));
@@ -32,20 +43,23 @@ export const api = {
       handleResponse<DeviceInfo[]>(r)
     ),
 
-  getTrustedDevices: () =>
-    fetch(`${BASE_URL}/api/devices/trusted`).then((r) => handleResponse<TrustedDevice[]>(r)),
+  getTrustedDevices: (deviceId?: string) =>
+    fetch(`${BASE_URL}/api/devices/trusted${deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : ''}`, {
+      headers: getAuthHeaders(),
+    }).then((r) => handleResponse<TrustedDevice[]>(r)),
 
-  addTrustedDevice: (payload: { device_id: string; device_name: string }) =>
+  addTrustedDevice: (payload: { device_id: string; device_name: string; owner_device_id?: string }) =>
     fetch(`${BASE_URL}/api/devices/trusted`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload),
     }).then((r) => handleResponse<{ status: string; device_id: string }>(r)),
 
-  removeTrustedDevice: (deviceId: string) =>
-    fetch(`${BASE_URL}/api/devices/trusted/${deviceId}`, { method: 'DELETE' }).then((r) =>
-      handleResponse<{ status: string }>(r)
-    ),
+  removeTrustedDevice: (deviceId: string, ownerDeviceId?: string) =>
+    fetch(
+      `${BASE_URL}/api/devices/trusted/${deviceId}${ownerDeviceId ? `?owner_device_id=${encodeURIComponent(ownerDeviceId)}` : ''}`,
+      { method: 'DELETE', headers: getAuthHeaders() }
+    ).then((r) => handleResponse<{ status: string }>(r)),
 
   disconnectDevice: (deviceId: string, untrust = true) =>
     fetch(`${BASE_URL}/api/devices/${deviceId}/disconnect?untrust=${untrust}`, {
@@ -125,47 +139,56 @@ export const api = {
     }).then((r) => handleResponse<TransferItem>(r)),
 
   getTransfers: (deviceId?: string) =>
-    fetch(`${BASE_URL}/api/transfers${deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : ''}`).then((r) =>
-      handleResponse<TransferItem[]>(r)
-    ),
+    fetch(`${BASE_URL}/api/transfers${deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : ''}`, {
+      headers: getAuthHeaders(),
+    }).then((r) => handleResponse<TransferItem[]>(r)),
 
   getTransfer: (transferId: string) =>
-    fetch(`${BASE_URL}/api/transfers/${transferId}`).then((r) => handleResponse<TransferItem>(r)),
+    fetch(`${BASE_URL}/api/transfers/${transferId}`, { headers: getAuthHeaders() }).then((r) =>
+      handleResponse<TransferItem>(r)
+    ),
 
   acceptTransfer: (transferId: string, trustDevice = false) =>
-    fetch(`${BASE_URL}/api/transfers/${transferId}/accept?trust_device=${trustDevice}`, { method: 'POST' }).then((r) =>
-      handleResponse<TransferItem>(r)
-    ),
+    fetch(`${BASE_URL}/api/transfers/${transferId}/accept?trust_device=${trustDevice}`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+    }).then((r) => handleResponse<TransferItem>(r)),
 
   rejectTransfer: (transferId: string) =>
-    fetch(`${BASE_URL}/api/transfers/${transferId}/reject`, { method: 'POST' }).then((r) =>
-      handleResponse<TransferItem>(r)
-    ),
+    fetch(`${BASE_URL}/api/transfers/${transferId}/reject`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+    }).then((r) => handleResponse<TransferItem>(r)),
 
   pauseTransfer: (transferId: string) =>
-    fetch(`${BASE_URL}/api/transfers/${transferId}/pause`, { method: 'POST' }).then((r) =>
-      handleResponse<TransferItem>(r)
-    ),
+    fetch(`${BASE_URL}/api/transfers/${transferId}/pause`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+    }).then((r) => handleResponse<TransferItem>(r)),
 
   resumeTransfer: (transferId: string) =>
-    fetch(`${BASE_URL}/api/transfers/${transferId}/resume`, { method: 'POST' }).then((r) =>
-      handleResponse<TransferItem>(r)
-    ),
+    fetch(`${BASE_URL}/api/transfers/${transferId}/resume`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+    }).then((r) => handleResponse<TransferItem>(r)),
 
   cancelTransfer: (transferId: string) =>
-    fetch(`${BASE_URL}/api/transfers/${transferId}/cancel`, { method: 'POST' }).then((r) =>
-      handleResponse<TransferItem>(r)
-    ),
+    fetch(`${BASE_URL}/api/transfers/${transferId}/cancel`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+    }).then((r) => handleResponse<TransferItem>(r)),
 
   completeTransfer: (transferId: string, transport = 'webrtc') =>
     fetch(`${BASE_URL}/api/transfers/${transferId}/complete?transport=${transport}`, {
       method: 'POST',
+      headers: getAuthHeaders(),
     }).then((r) => handleResponse<TransferItem>(r)),
 
   deleteTransfer: (transferId: string) =>
-    fetch(`${BASE_URL}/api/transfers/${transferId}`, { method: 'DELETE' }).then((r) =>
-      handleResponse<{ status: string; deleted: boolean }>(r)
-    ),
+    fetch(`${BASE_URL}/api/transfers/${transferId}`, {
+      method: 'DELETE',
+      headers: getAuthHeaders(),
+    }).then((r) => handleResponse<{ status: string; deleted: boolean }>(r)),
 
   uploadChunk: (
     transferId: string,
@@ -181,7 +204,7 @@ export const api = {
       `${BASE_URL}/api/transfers/${transferId}/files/${fileId}/chunks?chunk_index=${chunkIndex}&offset=${offset}`,
       {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/octet-stream' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/octet-stream' }),
         body: chunkBlob,
         signal: controller.signal,
       }

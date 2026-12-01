@@ -36,8 +36,11 @@ async def get_diagnostics(request: Request) -> Dict[str, Any]:
         os_display = "Cloud Container (Linux / Docker)"
         python_display = "3.11 (Hardened)"
         discovered_mdns = []
-        total_storage = 50 * 1024 * 1024 * 1024
-        free_storage = 50 * 1024 * 1024 * 1024
+        try:
+            total_storage, _, free_storage = shutil.disk_usage(str(settings.RECEIVED_DIR))
+        except Exception:
+            total_storage = 0
+            free_storage = 0
     else:
         primary_ip = get_primary_lan_ip()
         interfaces_raw = get_all_interfaces()

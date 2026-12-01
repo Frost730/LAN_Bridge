@@ -18,8 +18,32 @@ from ..websocket.manager import ws_manager
 from ..models.schemas import TransferCreatePayload
 from ..security.sanitization import sanitize_filename, is_safe_subpath
 
+from .routes_device import is_cloud_env
+
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/transfers", tags=["transfers"])
+
+
+async def send_to_transfer_participants(session, message: Dict[str, Any]) -> None:
+    """Send transfer WebSocket events strictly to the sender and receiver devices (never global broadcast)."""
+    sent_targets = set()
+    for dev_id in (session.sender_device_id, session.receiver_device_id):
+        if dev_id and dev_id not in sent_targets:
+            sent_targets.add(dev_id)
+            await ws_manager.send_to_device(dev_id, message)
+
+
+def _authorize_transfer_participant(session, request: Request, device_id: Optional[str] = None) -> None:
+    """
+    Verifies caller device identity matches sender or receiver when provided,
+    and strictly enforces participant identity in cloud/multi-tenant deployments.
+    """
+    caller_id = device_id or request.headers.get("x-device-id")
+    if caller_id:
+        if caller_id not in (session.sender_device_id, session.receiver_device_id):
+            raise HTTPException(status_code=403, detail="Not authorized to access this transfer")
+    elif is_cloud_env():
+        raise HTTPException(status_code=403, detail="Device identity required to access transfer in cloud mode")
 
 @router.post("")
 async def create_transfer(payload: TransferCreatePayload) -> Dict[str, Any]:
@@ -48,13 +72,13 @@ async def create_transfer(payload: TransferCreatePayload) -> Dict[str, Any]:
         encryption_key=payload.encryption_key
     )
 
-    # Check if sender is a trusted device or auto-approval is enabled
-    is_trusted = await db.is_trusted_device(payload.sender_device_id)
-    require_approval = await db.get_setting("require_approval", True)
+    # Check if sender is trusted specifically by this receiver or auto-approval is enabled locally
+    is_trusted = await db.is_trusted_device(payload.sender_device_id, owner_device_id=payload.receiver_device_id)
+    require_approval = True if is_cloud_env() else await db.get_setting("require_approval", True)
 
     if is_trusted or not require_approval:
         transfer_manager.accept_transfer(transfer_id)
-        # Notify sender to start streaming immediately (direct + broadcast for multi-tab / reconnect reliability)
+        # Notify participants strictly via targeted device routing
         accept_event = {
             "type": "transfer_accepted",
             "transfer_id": transfer_id,
@@ -62,9 +86,8 @@ async def create_transfer(payload: TransferCreatePayload) -> Dict[str, Any]:
             "receiver_device_id": payload.receiver_device_id,
             "transfer": session.to_dict()
         }
-        await ws_manager.send_to_device(payload.sender_device_id, accept_event)
-        await ws_manager.broadcast(accept_event)
-        await ws_manager.broadcast({
+        await send_to_transfer_participants(session, accept_event)
+        await send_to_transfer_participants(session, {
             "type": "transfer_created",
             "transfer": session.to_dict()
         })
@@ -75,43 +98,49 @@ async def create_transfer(payload: TransferCreatePayload) -> Dict[str, Any]:
         "type": "transfer_requested",
         "transfer": session.to_dict()
     })
-    # Also broadcast for visibility across host and paired tabs
-    await ws_manager.broadcast({
+    # Notify only sender and receiver of the created transfer session
+    await send_to_transfer_participants(session, {
         "type": "transfer_created",
         "transfer": session.to_dict()
     })
 
     return session.to_dict()
 
-from .routes_device import is_cloud_env
-
 @router.get("")
-async def list_transfers(device_id: Optional[str] = Query(None)) -> List[Dict[str, Any]]:
+async def list_transfers(request: Request, device_id: Optional[str] = Query(None)) -> List[Dict[str, Any]]:
+    caller_id = device_id or request.headers.get("x-device-id")
     transfers = transfer_manager.get_all_transfers()
     if is_cloud_env():
-        if not device_id:
+        if not caller_id:
             return []
-        return [t for t in transfers if t.get("sender_device_id") == device_id or t.get("receiver_device_id") == device_id]
-    if device_id:
-        return [t for t in transfers if t.get("sender_device_id") == device_id or t.get("receiver_device_id") == device_id]
+        return [t for t in transfers if t.get("sender_device_id") == caller_id or t.get("receiver_device_id") == caller_id]
+    if caller_id:
+        return [t for t in transfers if t.get("sender_device_id") == caller_id or t.get("receiver_device_id") == caller_id]
     return transfers
 
 @router.get("/{transfer_id}")
-async def get_transfer(transfer_id: str) -> Dict[str, Any]:
+async def get_transfer(transfer_id: str, request: Request, device_id: Optional[str] = Query(None)) -> Dict[str, Any]:
     session = transfer_manager.get_transfer(transfer_id)
     if not session:
         raise HTTPException(status_code=404, detail="Transfer not found")
+    _authorize_transfer_participant(session, request, device_id)
     return session.to_dict()
 
 @router.post("/{transfer_id}/accept")
-async def accept_transfer(transfer_id: str, trust_device: bool = Query(False)) -> Dict[str, Any]:
+async def accept_transfer(
+    transfer_id: str,
+    request: Request,
+    trust_device: bool = Query(False),
+    device_id: Optional[str] = Query(None),
+) -> Dict[str, Any]:
     session = transfer_manager.get_transfer(transfer_id)
     if not session:
         raise HTTPException(status_code=404, detail="Transfer not found")
+    _authorize_transfer_participant(session, request, device_id)
 
-    # If trust_device requested, register sender as trusted device
+    # If trust_device requested, register sender as trusted specifically for this receiver
     if trust_device and session.sender_device_id:
-        await db.trust_device(session.sender_device_id, session.sender_name)
+        await db.trust_device(session.sender_device_id, session.sender_name, owner_device_id=session.receiver_device_id)
         await ws_manager.broadcast_peer_list()
 
     # Idempotent check: if already accepted / transferring, avoid duplicate notification
@@ -122,7 +151,7 @@ async def accept_transfer(transfer_id: str, trust_device: bool = Query(False)) -
     if not success:
         raise HTTPException(status_code=400, detail="Cannot accept transfer in current state")
 
-    # Notify sender that transfer was accepted and it can start sending chunks
+    # Notify sender and receiver strictly via targeted WebSocket delivery
     accept_event = {
         "type": "transfer_accepted",
         "transfer_id": transfer_id,
@@ -130,9 +159,8 @@ async def accept_transfer(transfer_id: str, trust_device: bool = Query(False)) -
         "receiver_device_id": session.receiver_device_id,
         "transfer": session.to_dict()
     }
-    await ws_manager.send_to_device(session.sender_device_id, accept_event)
-    await ws_manager.broadcast(accept_event)
-    await ws_manager.broadcast({
+    await send_to_transfer_participants(session, accept_event)
+    await send_to_transfer_participants(session, {
         "type": "transfer_updated",
         "transfer": session.to_dict()
     })
@@ -140,12 +168,14 @@ async def accept_transfer(transfer_id: str, trust_device: bool = Query(False)) -
     return session.to_dict()
 
 @router.post("/{transfer_id}/reject")
-async def reject_transfer(transfer_id: str) -> Dict[str, Any]:
+async def reject_transfer(transfer_id: str, request: Request, device_id: Optional[str] = Query(None)) -> Dict[str, Any]:
     session = transfer_manager.get_transfer(transfer_id)
     if not session:
         return {"status": "ok", "deleted": True, "transfer_id": transfer_id}
+    _authorize_transfer_participant(session, request, device_id)
 
     sender_device_id = session.sender_device_id
+    receiver_device_id = session.receiver_device_id
     transfer_manager.delete_transfer(transfer_id)
 
     if sender_device_id:
@@ -153,39 +183,41 @@ async def reject_transfer(transfer_id: str) -> Dict[str, Any]:
             "type": "transfer_rejected",
             "transfer_id": transfer_id
         })
-
-    await ws_manager.broadcast({
-        "type": "transfer_deleted",
-        "transfer_id": transfer_id
-    })
+    if receiver_device_id:
+        await ws_manager.send_to_device(receiver_device_id, {
+            "type": "transfer_deleted",
+            "transfer_id": transfer_id
+        })
 
     return {"status": "ok", "deleted": True, "transfer_id": transfer_id}
 
 @router.post("/{transfer_id}/pause")
-async def pause_transfer(transfer_id: str) -> Dict[str, Any]:
+async def pause_transfer(transfer_id: str, request: Request, device_id: Optional[str] = Query(None)) -> Dict[str, Any]:
     session = transfer_manager.get_transfer(transfer_id)
     if not session:
         raise HTTPException(status_code=404, detail="Transfer not found")
+    _authorize_transfer_participant(session, request, device_id)
 
     if not transfer_manager.pause_transfer(transfer_id):
         raise HTTPException(status_code=400, detail="Cannot pause transfer")
 
-    await ws_manager.broadcast({
+    await send_to_transfer_participants(session, {
         "type": "transfer_paused",
         "transfer": session.to_dict()
     })
     return session.to_dict()
 
 @router.post("/{transfer_id}/resume")
-async def resume_transfer(transfer_id: str) -> Dict[str, Any]:
+async def resume_transfer(transfer_id: str, request: Request, device_id: Optional[str] = Query(None)) -> Dict[str, Any]:
     session = transfer_manager.get_transfer(transfer_id)
     if not session:
         raise HTTPException(status_code=404, detail="Transfer not found")
+    _authorize_transfer_participant(session, request, device_id)
 
     if not transfer_manager.resume_transfer(transfer_id):
         raise HTTPException(status_code=400, detail="Cannot resume transfer")
 
-    await ws_manager.broadcast({
+    await send_to_transfer_participants(session, {
         "type": "transfer_resumed",
         "transfer": session.to_dict()
     })
@@ -193,33 +225,40 @@ async def resume_transfer(transfer_id: str) -> Dict[str, Any]:
     return session.to_dict()
 
 @router.post("/{transfer_id}/cancel")
-async def cancel_transfer(transfer_id: str) -> Dict[str, Any]:
+async def cancel_transfer(transfer_id: str, request: Request, device_id: Optional[str] = Query(None)) -> Dict[str, Any]:
     session = transfer_manager.get_transfer(transfer_id)
     if not session:
         raise HTTPException(status_code=404, detail="Transfer not found")
+    _authorize_transfer_participant(session, request, device_id)
 
     transfer_manager.cancel_transfer(transfer_id)
-    await ws_manager.broadcast({
+    await send_to_transfer_participants(session, {
         "type": "transfer_cancelled",
         "transfer": session.to_dict()
     })
     return session.to_dict()
 
 @router.post("/{transfer_id}/complete")
-async def complete_transfer(transfer_id: str, transport: str = Query("webrtc")) -> Dict[str, Any]:
+async def complete_transfer(
+    transfer_id: str,
+    request: Request,
+    transport: str = Query("webrtc"),
+    device_id: Optional[str] = Query(None),
+) -> Dict[str, Any]:
     session = transfer_manager.get_transfer(transfer_id)
     if not session:
         raise HTTPException(status_code=404, detail="Transfer not found")
+    _authorize_transfer_participant(session, request, device_id)
 
     success = await transfer_manager.complete_transfer(transfer_id, transport=transport)
     if not success:
-        await ws_manager.broadcast({
+        await send_to_transfer_participants(session, {
             "type": "transfer_updated",
             "transfer": session.to_dict()
         })
         raise HTTPException(status_code=400, detail=session.error_message or "Could not complete transfer")
 
-    await ws_manager.broadcast({
+    await send_to_transfer_participants(session, {
         "type": "transfer_completed",
         "transfer_id": transfer_id,
         "transfer": session.to_dict()
@@ -227,15 +266,25 @@ async def complete_transfer(transfer_id: str, transport: str = Query("webrtc")) 
     return session.to_dict()
 
 @router.delete("/{transfer_id}")
-async def delete_transfer(transfer_id: str) -> Dict[str, Any]:
+async def delete_transfer(transfer_id: str, request: Request, device_id: Optional[str] = Query(None)) -> Dict[str, Any]:
+    session = transfer_manager.get_transfer(transfer_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Transfer not found")
+    _authorize_transfer_participant(session, request, device_id)
+
+    sender_id = session.sender_device_id
+    receiver_id = session.receiver_device_id
     deleted = transfer_manager.delete_transfer(transfer_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Transfer not found")
 
-    await ws_manager.broadcast({
+    delete_msg = {
         "type": "transfer_deleted",
         "transfer_id": transfer_id
-    })
+    }
+    for target in {sender_id, receiver_id}:
+        if target:
+            await ws_manager.send_to_device(target, delete_msg)
     return {"status": "ok", "deleted": True, "transfer_id": transfer_id}
 
 @router.put("/{transfer_id}/files/{file_id}/chunks")
@@ -261,6 +310,7 @@ async def upload_chunk(
     session = transfer_manager.get_transfer(transfer_id)
     if not session:
         raise HTTPException(status_code=404, detail="Transfer not found")
+    _authorize_transfer_participant(session, request)
 
     file_obj = session.files.get(file_id)
     if not file_obj:
@@ -290,7 +340,7 @@ async def upload_chunk(
             if session:
                 session.status = TransferState.FAILED
                 session.error_message = "Server disk full. For large files, use direct WebRTC P2P or local Wi-Fi."
-                await ws_manager.broadcast({
+                await send_to_transfer_participants(session, {
                     "type": "transfer_updated",
                     "transfer": session.to_dict()
                 })
@@ -316,24 +366,23 @@ async def upload_chunk(
     # Throttled progress broadcast (at most once every 200ms or on completion) to eliminate event-loop congestion
     now = time.time()
     is_finished = (session and session.status == TransferState.COMPLETED) or (file_obj and file_obj.status == FileTransferState.COMPLETED)
-    if is_finished or (now - getattr(session, "last_progress_broadcast", 0.0) >= 0.20):
-        if session:
-            session.last_progress_broadcast = now
-        await ws_manager.broadcast({
+    if session and (is_finished or (now - getattr(session, "last_progress_broadcast", 0.0) >= 0.20)):
+        session.last_progress_broadcast = now
+        await send_to_transfer_participants(session, {
             "type": "transfer_progress",
             "transfer_id": transfer_id,
             "file_id": file_id,
-            "bytes_transferred": session.bytes_transferred if session else 0,
-            "progress_percentage": round(session.progress_percentage, 1) if session else 0,
+            "bytes_transferred": session.bytes_transferred,
+            "progress_percentage": round(session.progress_percentage, 1),
             "speed_bps": round(speed, 1),
             "eta_seconds": eta,
-            "status": session.status.value if session else "transferring",
+            "status": session.status.value,
             "transport": "http"
         })
 
     if session and session.status == TransferState.COMPLETED:
         session.transport = "http"
-        await ws_manager.broadcast({
+        await send_to_transfer_participants(session, {
             "type": "transfer_completed",
             "transfer_id": transfer_id,
             "transfer": session.to_dict()
@@ -396,15 +445,20 @@ async def should_auto_delete() -> bool:
 @router.get("/{transfer_id}/download")
 async def download_file(
     transfer_id: str,
+    request: Request,
     background_tasks: BackgroundTasks,
-    file_id: Optional[str] = None
+    file_id: Optional[str] = None,
+    device_id: Optional[str] = Query(None),
 ):
     session = transfer_manager.get_transfer(transfer_id)
     if not session:
         # Check DB history fallback if container restarted
+        caller_id = device_id or request.headers.get("x-device-id")
         history = await db.get_history(limit=50)
         matched = next((h for h in history if h.get("transfer_id") == transfer_id), None)
         if matched:
+            if is_cloud_env() and (not caller_id or caller_id not in (matched.get("sender_device_id"), matched.get("receiver_device_id"))):
+                raise HTTPException(status_code=403, detail="Not authorized to download this file")
             safe_fname = sanitize_filename(matched["filename"])
             cand = (settings.RECEIVED_DIR / safe_fname).resolve()
             if cand.exists() and is_safe_subpath(cand, settings.RECEIVED_DIR):
@@ -419,6 +473,8 @@ async def download_file(
                 )
         raise HTTPException(status_code=404, detail="Transfer not found or expired")
 
+    _authorize_transfer_participant(session, request, device_id)
+
     file_obj = None
     if file_id:
         file_obj = session.files.get(file_id)
@@ -427,7 +483,7 @@ async def download_file(
 
     # If it's a folder or multi-file transfer and no single file requested, redirect to zip download
     if not file_obj and (session.is_folder or len(session.files) > 1):
-        return await download_transfer_zip(transfer_id, background_tasks)
+        return await download_transfer_zip(transfer_id, request, background_tasks, device_id=device_id)
 
     if not file_obj:
         raise HTTPException(status_code=404, detail="File not found in transfer")
@@ -475,7 +531,12 @@ async def download_file(
     )
 
 @router.get("/{transfer_id}/download-zip")
-async def download_transfer_zip(transfer_id: str, background_tasks: BackgroundTasks):
+async def download_transfer_zip(
+    transfer_id: str,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    device_id: Optional[str] = Query(None),
+):
     """
     Provides graceful fallback for folder and multi-file downloads on browsers
     that do not support native directory writing.
@@ -485,6 +546,7 @@ async def download_transfer_zip(transfer_id: str, background_tasks: BackgroundTa
     session = transfer_manager.get_transfer(transfer_id)
     if not session:
         raise HTTPException(status_code=404, detail="Transfer not found")
+    _authorize_transfer_participant(session, request, device_id)
 
     safe_root = sanitize_filename(session.root_name) if session.root_name else "Transfer"
     zip_filename = f"{safe_root}.zip" if session.is_folder else f"{session.transfer_id[:8]}_files.zip"

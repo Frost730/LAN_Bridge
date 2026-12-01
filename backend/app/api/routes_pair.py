@@ -73,19 +73,19 @@ async def request_pairing(payload: PairRequestPayload, request: Request) -> Dict
 
     # 2. Verify code or token if provided
     is_valid = False
+    owner_id: Optional[str] = None
     if payload.pairing_token:
-        is_valid = token_manager.verify_pairing_token(payload.pairing_token)
+        is_valid, owner_id = token_manager.verify_pairing_token_with_owner(payload.pairing_token)
         if not is_valid:
             raise HTTPException(status_code=400, detail="Invalid or expired QR pairing token")
     elif payload.pairing_code:
-        is_valid = token_manager.verify_pairing_code(payload.pairing_code, client_ip)
+        is_valid, owner_id = token_manager.verify_pairing_code_with_owner(payload.pairing_code, client_ip)
         if not is_valid:
             raise HTTPException(status_code=400, detail="Invalid or expired 6-digit pairing code")
     else:
         raise HTTPException(status_code=400, detail="Pairing code or QR token required")
 
     # If this pair was with a specific owner device, link them across networks
-    owner_id = token_manager.get_last_verified_owner()
     if owner_id:
         ws_manager.pair_devices(payload.device_id, owner_id)
 
@@ -108,21 +108,27 @@ async def request_pairing(payload: PairRequestPayload, request: Request) -> Dict
             "message": "Connected successfully"
         }
 
-    # 4. Save to pending and notify host via WebSocket
+    # 4. Save to pending and notify only the pairing owner (or local host) via WebSocket
     pending_pair_requests[payload.device_id] = {
         "device_id": payload.device_id,
         "device_name": payload.device_name,
         "device_type": payload.device_type,
         "os": payload.os,
         "browser": payload.browser,
-        "ip_address": client_ip
+        "ip_address": client_ip,
+        "owner_device_id": owner_id,
     }
 
-    # Notify host or broadcast
-    await ws_manager.broadcast({
+    pair_event = {
         "type": "pair_request",
         "device": pending_pair_requests[payload.device_id]
-    })
+    }
+    if owner_id:
+        await ws_manager.send_to_device(owner_id, pair_event)
+    else:
+        sent = await ws_manager.send_to_host(pair_event)
+        if not sent and not cloud_active:
+            await ws_manager.broadcast(pair_event)
 
     return {
         "status": "pending",
@@ -133,9 +139,10 @@ async def request_pairing(payload: PairRequestPayload, request: Request) -> Dict
 async def approve_pairing(payload: PairApprovalPayload) -> Dict[str, Any]:
     pending = pending_pair_requests.pop(payload.device_id, None)
     device_name = pending["device_name"] if pending else "Paired Device"
+    owner_id = pending.get("owner_device_id") if pending else None
 
     if payload.trust_device:
-        await db.trust_device(payload.device_id, device_name)
+        await db.trust_device(payload.device_id, device_name, owner_device_id=owner_id)
 
     session_token = token_manager.create_session(payload.device_id, device_name)
 

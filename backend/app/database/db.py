@@ -31,6 +31,14 @@ CREATE TABLE IF NOT EXISTS trusted_devices (
     trusted_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS scoped_trusted_devices (
+    owner_device_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    device_name TEXT NOT NULL,
+    trusted_at REAL NOT NULL,
+    PRIMARY KEY (owner_device_id, device_id)
+);
+
 CREATE TABLE IF NOT EXISTS transfers (
     id TEXT PRIMARY KEY,
     sender_device_id TEXT NOT NULL,
@@ -175,30 +183,78 @@ class Database:
             """, (device_id, name, device_type, os_name, browser, ip, now, now))
             await db.commit()
 
-    async def is_trusted_device(self, device_id: str) -> bool:
+    async def is_trusted_device(self, device_id: str, owner_device_id: Optional[str] = None) -> bool:
+        from ..config import is_cloud_env
         async with self.get_connection() as db:
+            if owner_device_id:
+                async with db.execute(
+                    "SELECT 1 FROM scoped_trusted_devices WHERE owner_device_id = ? AND device_id = ?",
+                    (owner_device_id, device_id)
+                ) as cursor:
+                    if await cursor.fetchone() is not None:
+                        return True
+                # In cloud/multi-tenant environments, never leak global trust across unrelated peers
+                if is_cloud_env():
+                    return False
+
             async with db.execute("SELECT 1 FROM trusted_devices WHERE device_id = ?", (device_id,)) as cursor:
                 row = await cursor.fetchone()
                 return row is not None
 
-    async def trust_device(self, device_id: str, device_name: str) -> None:
+    async def trust_device(self, device_id: str, device_name: str, owner_device_id: Optional[str] = None) -> None:
         import time
+        now = time.time()
         async with self.get_connection() as db:
-            await db.execute(
-                "INSERT INTO trusted_devices (device_id, device_name, trusted_at) VALUES (?, ?, ?) ON CONFLICT(device_id) DO UPDATE SET device_name = excluded.device_name",
-                (device_id, device_name, time.time())
-            )
-            await db.execute("UPDATE devices SET is_trusted = 1 WHERE device_id = ?", (device_id,))
+            if owner_device_id:
+                await db.execute(
+                    """
+                    INSERT INTO scoped_trusted_devices (owner_device_id, device_id, device_name, trusted_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(owner_device_id, device_id) DO UPDATE SET device_name = excluded.device_name, trusted_at = excluded.trusted_at
+                    """,
+                    (owner_device_id, device_id, device_name, now)
+                )
+            else:
+                await db.execute(
+                    "INSERT INTO trusted_devices (device_id, device_name, trusted_at) VALUES (?, ?, ?) ON CONFLICT(device_id) DO UPDATE SET device_name = excluded.device_name",
+                    (device_id, device_name, now)
+                )
+                await db.execute("UPDATE devices SET is_trusted = 1 WHERE device_id = ?", (device_id,))
             await db.commit()
 
-    async def remove_trusted_device(self, device_id: str) -> None:
+    async def remove_trusted_device(self, device_id: str, owner_device_id: Optional[str] = None) -> None:
         async with self.get_connection() as db:
-            await db.execute("DELETE FROM trusted_devices WHERE device_id = ?", (device_id,))
-            await db.execute("UPDATE devices SET is_trusted = 0 WHERE device_id = ?", (device_id,))
+            if owner_device_id:
+                await db.execute(
+                    "DELETE FROM scoped_trusted_devices WHERE owner_device_id = ? AND device_id = ?",
+                    (owner_device_id, device_id)
+                )
+            else:
+                await db.execute("DELETE FROM trusted_devices WHERE device_id = ?", (device_id,))
+                await db.execute("DELETE FROM scoped_trusted_devices WHERE device_id = ?", (device_id,))
+                await db.execute("UPDATE devices SET is_trusted = 0 WHERE device_id = ?", (device_id,))
             await db.commit()
 
-    async def get_trusted_devices(self) -> List[Dict[str, Any]]:
+    async def get_trusted_devices(self, owner_device_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        from ..config import is_cloud_env
         async with self.get_connection() as db:
+            if owner_device_id:
+                async with db.execute(
+                    "SELECT device_id, device_name, trusted_at FROM scoped_trusted_devices WHERE owner_device_id = ? ORDER BY trusted_at DESC",
+                    (owner_device_id,)
+                ) as cursor:
+                    rows = await cursor.fetchall()
+                    scoped = [dict(row) for row in rows]
+                if is_cloud_env():
+                    return scoped
+                # Locally merge legacy host-level trusted devices
+                async with db.execute("SELECT device_id, device_name, trusted_at FROM trusted_devices ORDER BY trusted_at DESC") as cursor:
+                    legacy = [dict(row) for row in await cursor.fetchall()]
+                seen = {d["device_id"] for d in scoped}
+                return scoped + [d for d in legacy if d["device_id"] not in seen]
+
+            if is_cloud_env():
+                return []
             async with db.execute("SELECT device_id, device_name, trusted_at FROM trusted_devices ORDER BY trusted_at DESC") as cursor:
                 rows = await cursor.fetchall()
                 return [dict(row) for row in rows]

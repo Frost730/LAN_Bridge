@@ -465,114 +465,156 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
 
     const targetDeviceId = files[0].targetDeviceId;
     const overallTotalSize = files.reduce((acc, f) => acc + f.fileObj.size, 0);
+    const engineConfig = getTransferConfig();
+    const strictP2POnly = engineConfig.strictP2POnly;
 
     try {
-      // 1. Try WebRTC P2P DataChannel connection first (2.5s fast timeout to prevent UI hang)
-      // For large files (>300MB), WebRTC in-memory chunk accumulation exhausts browser V8 heap limit.
-      // Automatically route multi-gigabyte files to direct HTTP chunk streaming!
+      // 1. Try WebRTC P2P DataChannel first (7s timeout for cross-network ICE/TURN negotiation).
+      // Supports unlimited file sizes when the receiver supports disk-backed OPFS streaming.
       let webrtcSuccess = false;
-      const isLargeFile = overallTotalSize > 300 * 1024 * 1024;
-      if (!isLargeFile && !webrtcManager.isWebRTCFailed(targetDeviceId)) {
+      let webrtcFailureReason = '';
+      const isOverMemoryLimit = overallTotalSize > 300 * 1024 * 1024;
+      const peerOpfsKnownFalse = webrtcManager.peerSupportsOpfs(targetDeviceId) === false;
+      const shouldTryWebRTC =
+        strictP2POnly ||
+        ((!isOverMemoryLimit || !peerOpfsKnownFalse) && !webrtcManager.isWebRTCFailed(targetDeviceId));
+
+      if (shouldTryWebRTC) {
         try {
-          const channel = await webrtcManager.connectToPeer(targetDeviceId, 2500);
+          const channel = await webrtcManager.connectToPeer(targetDeviceId, 7000, strictP2POnly);
           if (channel && channel.readyState === 'open') {
             const ctrl = activeControlRef.current.get(transferId) || { paused: false, cancelled: false };
             if (ctrl.cancelled) {
               return;
             }
 
-            setTransfers((prev) =>
-              prev.map((t) => (t.transfer_id === transferId ? { ...t, transport: 'webrtc', status: 'transferring' } : t))
-            );
-
-            const engineConfig = getTransferConfig();
-            const webrtcChunkSize = engineConfig.performanceMode ? 128 * 1024 : 64 * 1024;
-            let lastProgressTime = 0;
-            const senderSpeedCalc = new SpeedCalculator(2.5);
-            const overallTotalSize = files.reduce((acc, f) => acc + f.fileObj.size, 0);
-            let cumulativeBytesBefore = 0;
-
-            for (const item of files) {
-              if (ctrl.cancelled) break;
-
-              await webrtcManager.sendFileOverDataChannel(
-                channel,
-                transferId,
-                item.fileId,
-                item.fileObj,
-                item.relativePath,
-                item.sha256 || '',
-                webrtcChunkSize,
-                (sentInFile) => {
-                  const now = Date.now();
-                  const totalSent = cumulativeBytesBefore + sentInFile;
-                  senderSpeedCalc.record(totalSent, now);
-                  const pct = Math.min(100, Math.round((totalSent / overallTotalSize) * 100));
-
-                  if (pct === 100 || !engineConfig.performanceMode || now - lastProgressTime > 100) {
-                    lastProgressTime = now;
-                    const speed = Math.round(senderSpeedCalc.getSpeed());
-                    const eta = senderSpeedCalc.getETA(overallTotalSize, totalSent);
-
-                    setTransfers((prev) =>
-                      prev.map((t) =>
-                        t.transfer_id === transferId
-                          ? {
-                              ...t,
-                              bytes_transferred: totalSent,
-                              progress_percentage: pct,
-                              speed_bps: speed,
-                              eta_seconds: pct === 100 ? 0 : eta,
-                              status: pct === 100 ? 'completed' : 'transferring',
-                              transport: 'webrtc',
-                            }
-                          : t
-                      )
-                    );
-                  }
-                },
-                () => activeControlRef.current.get(transferId) || { paused: false, cancelled: false }
-              );
-
-              cumulativeBytesBefore += item.fileObj.size;
+            // For files > 300 MB, wait briefly for peer OPFS capability announcement to avoid browser OOM
+            if (isOverMemoryLimit && webrtcManager.peerSupportsOpfs(targetDeviceId) === null) {
+              for (let w = 0; w < 10; w++) {
+                await new Promise((r) => setTimeout(r, 25));
+                if (webrtcManager.peerSupportsOpfs(targetDeviceId) !== null) break;
+              }
             }
 
-            if (!ctrl.cancelled) {
-              webrtcSuccess = true;
+            if (isOverMemoryLimit && webrtcManager.peerSupportsOpfs(targetDeviceId) !== true) {
+              webrtcFailureReason =
+                'Receiver browser does not support disk-backed OPFS streaming for files > 300 MB on this connection.';
+              if (strictP2POnly) {
+                throw new Error(webrtcFailureReason);
+              }
+              console.log('[Transport] Receiver OPFS unavailable for >300MB transfer, using HTTP streaming.');
+            } else {
               setTransfers((prev) =>
-                prev.map((t) =>
-                  t.transfer_id === transferId
-                    ? {
-                        ...t,
-                        bytes_transferred: overallTotalSize,
-                        progress_percentage: 100,
-                        speed_bps: 0,
-                        eta_seconds: 0,
-                        status: 'completed',
-                        transport: 'webrtc',
-                      }
-                    : t
-                )
+                prev.map((t) => (t.transfer_id === transferId ? { ...t, transport: 'webrtc', status: 'transferring' } : t))
               );
 
-              // Notify backend of sender completion
-              api.completeTransfer(transferId, 'webrtc').catch((err) => {
-                console.warn('[WebRTC] Error notifying completeTransfer from sender:', err);
-              });
-              localFilesRef.current.delete(transferId);
-              activeControlRef.current.delete(transferId);
-              return;
+              const webrtcChunkSize = engineConfig.performanceMode ? 128 * 1024 : 64 * 1024;
+              let lastProgressTime = 0;
+              const senderSpeedCalc = new SpeedCalculator(2.5);
+              let cumulativeBytesBefore = 0;
+
+              for (const item of files) {
+                if (ctrl.cancelled) break;
+
+                await webrtcManager.sendFileOverDataChannel(
+                  targetDeviceId,
+                  channel,
+                  transferId,
+                  item.fileId,
+                  item.fileObj,
+                  item.relativePath,
+                  item.sha256 || '',
+                  webrtcChunkSize,
+                  (sentInFile) => {
+                    const now = Date.now();
+                    const totalSent = cumulativeBytesBefore + sentInFile;
+                    senderSpeedCalc.record(totalSent, now);
+                    const pct = Math.min(100, Math.round((totalSent / overallTotalSize) * 100));
+
+                    if (pct === 100 || !engineConfig.performanceMode || now - lastProgressTime > 100) {
+                      lastProgressTime = now;
+                      const speed = Math.round(senderSpeedCalc.getSpeed());
+                      const eta = senderSpeedCalc.getETA(overallTotalSize, totalSent);
+
+                      setTransfers((prev) =>
+                        prev.map((t) =>
+                          t.transfer_id === transferId
+                            ? {
+                                ...t,
+                                bytes_transferred: totalSent,
+                                progress_percentage: pct,
+                                speed_bps: speed,
+                                eta_seconds: pct === 100 ? 0 : eta,
+                                status: pct === 100 ? 'completed' : 'transferring',
+                                transport: 'webrtc',
+                              }
+                            : t
+                        )
+                      );
+                    }
+                  },
+                  () => activeControlRef.current.get(transferId) || { paused: false, cancelled: false }
+                );
+
+                cumulativeBytesBefore += item.fileObj.size;
+              }
+
+              if (!ctrl.cancelled) {
+                webrtcSuccess = true;
+                setTransfers((prev) =>
+                  prev.map((t) =>
+                    t.transfer_id === transferId
+                      ? {
+                          ...t,
+                          bytes_transferred: overallTotalSize,
+                          progress_percentage: 100,
+                          speed_bps: 0,
+                          eta_seconds: 0,
+                          status: 'completed',
+                          transport: 'webrtc',
+                        }
+                      : t
+                  )
+                );
+
+                // Notify backend of sender completion
+                api.completeTransfer(transferId, 'webrtc').catch((err) => {
+                  console.warn('[WebRTC] Error notifying completeTransfer from sender:', err);
+                });
+                localFilesRef.current.delete(transferId);
+                activeControlRef.current.delete(transferId);
+                return;
+              }
             }
           }
-        } catch (err) {
-          console.warn('[Transport] WebRTC P2P skipped or failed during streaming, seamlessly using HTTP streaming:', err);
+        } catch (err: any) {
+          webrtcFailureReason = err?.message || 'WebRTC connection failed or timed out';
+          console.warn('[Transport] WebRTC P2P failed or timed out:', webrtcFailureReason);
           webrtcManager.markWebRTCFailed(targetDeviceId);
         }
       }
 
-      // 2. Seamless Fallback: HTTP chunk streaming
+      // 2. HTTP chunk streaming fallback (blocked if Strict P2P Only is enabled)
       const ctrl = activeControlRef.current.get(transferId) || { paused: false, cancelled: false };
       if (!ctrl.cancelled && !webrtcSuccess) {
+        if (strictP2POnly) {
+          setTransfers((prev) =>
+            prev.map((t) =>
+              t.transfer_id === transferId
+                ? {
+                    ...t,
+                    status: 'failed',
+                    speed_bps: 0,
+                    error_message:
+                      webrtcFailureReason ||
+                      'Direct P2P connection failed while Strict P2P Only is enabled (server relay blocked). Disable Strict P2P Only in Settings to allow server fallback.',
+                  }
+                : t
+            )
+          );
+          api.cancelTransfer(transferId).catch(() => {});
+          return;
+        }
         setTransfers((prev) =>
           prev.map((t) => (t.transfer_id === transferId ? { ...t, transport: 'http', status: 'transferring' } : t))
         );
@@ -623,8 +665,9 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
           })
         );
       },
-      (transfer_id, file_id, filename, relative_path, blob, verified) => {
+      (transfer_id, file_id, filename, relative_path, blob, verified, cleanupOpfs) => {
         if (!verified) {
+          cleanupOpfs?.().catch(() => {});
           console.error(`[WebRTC] Incomplete/truncated file received for transfer ${transfer_id} (${filename})`);
           setTransfers((prev) =>
             prev.map((t) =>
@@ -632,7 +675,7 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
                 ? {
                     ...t,
                     status: 'failed',
-                    error_message: `Transfer incomplete: received truncated file (${formatBytes(blob.size)} of ${formatBytes(t.total_size)}). Try transferring via HTTP Relay.`,
+                    error_message: `Transfer incomplete: received truncated file (${formatBytes(blob.size)} of ${formatBytes(t.total_size)}). Try transferring again.`,
                   }
                 : t
             )
@@ -640,9 +683,9 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
           return;
         }
 
-        // Store received file in memory so the user can choose when to save it
+        // Store received file handle/blob so user decides when to save it
         const objectUrl = URL.createObjectURL(blob);
-        webrtcReceivedFiles.set(`${transfer_id}:${file_id}`, { blob, filename, objectUrl });
+        webrtcReceivedFiles.set(`${transfer_id}:${file_id}`, { blob, filename, objectUrl, cleanupOpfs });
 
         // Multi-file tracking: check if all files of the transfer have arrived
         let fileSet = receivedFilesByTransferRef.current.get(transfer_id);
@@ -694,6 +737,12 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
 
     const unsubCreated = wsClient.on('transfer_created', (data) => {
       if (data.transfer) {
+        if (
+          data.transfer.sender_device_id !== localDeviceId &&
+          data.transfer.receiver_device_id !== localDeviceId
+        ) {
+          return;
+        }
         const item = normalizeTransfer(data.transfer);
         setTransfers((prev) => {
           const exists = prev.some((t) => t.transfer_id === item.transfer_id);
@@ -778,6 +827,12 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
 
     const unsubUpdated = wsClient.on('transfer_updated', async (data) => {
       if (data.transfer) {
+        if (
+          data.transfer.sender_device_id !== localDeviceId &&
+          data.transfer.receiver_device_id !== localDeviceId
+        ) {
+          return;
+        }
         const item = normalizeTransfer(data.transfer);
         setTransfers((prev) => {
           const exists = prev.some((t) => t.transfer_id === item.transfer_id);
@@ -829,6 +884,12 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
       let completedItem: TransferItem | null = null;
 
       if (data.transfer) {
+        if (
+          data.transfer.sender_device_id !== localDeviceId &&
+          data.transfer.receiver_device_id !== localDeviceId
+        ) {
+          return;
+        }
         completedItem = normalizeTransfer(data.transfer);
         setTransfers((prev) => {
           const exists = prev.some((t) => t.transfer_id === completedItem!.transfer_id);
@@ -943,15 +1004,20 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
   ) => {
     setIsSending(true);
     try {
-      // 1. Prepare metadata & hashes
+      // 1. Prepare metadata & hashes (cap pre-send SHA-256 at 128 MB cumulative to keep large batches instant)
       const preparedFiles = [];
       const fileMappings = [];
+      let hashedBytesBudget = 128 * 1024 * 1024;
 
       for (let i = 0; i < files.length; i++) {
         const item = files[i];
         const fileId = `file_${i}_${Date.now()}`;
         const { file: resolvedFile, size: actualSize } = await getResolvedFileAndSize(item.file);
-        const hash = await calculateFileSHA256(resolvedFile);
+        const skipPreHash = actualSize > hashedBytesBudget || files.length > 50;
+        const hash = await calculateFileSHA256(resolvedFile, undefined, skipPreHash);
+        if (hash) {
+          hashedBytesBudget = Math.max(0, hashedBytesBudget - actualSize);
+        }
 
         preparedFiles.push({
           file_id: fileId,
@@ -1049,6 +1115,7 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
           await api.addTrustedDevice({
             device_id: currentIncoming.sender_device_id,
             device_name: currentIncoming.sender_name || 'Trusted Device',
+            owner_device_id: localDeviceId,
           });
         } catch {}
       }
@@ -1130,11 +1197,12 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
     localFilesRef.current.delete(transferId);
     activeControlRef.current.delete(transferId);
 
-    // Free memory for any WebRTC blobs and object URLs associated with this transfer
+    // Free memory and OPFS temp files for any WebRTC blobs and object URLs associated with this transfer
     for (const [key, value] of webrtcReceivedFiles.entries()) {
       if (key.startsWith(`${transferId}:`)) {
         try {
           URL.revokeObjectURL(value.objectUrl);
+          void value.cleanupOpfs?.();
         } catch {}
         webrtcReceivedFiles.delete(key);
       }
@@ -1168,11 +1236,12 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
     localFilesRef.current.delete(transferId);
     activeControlRef.current.delete(transferId);
 
-    // Free memory for any WebRTC blobs and object URLs associated with this transfer
+    // Free memory and OPFS temp files for any WebRTC blobs and object URLs associated with this transfer
     for (const [key, value] of webrtcReceivedFiles.entries()) {
       if (key.startsWith(`${transferId}:`)) {
         try {
           URL.revokeObjectURL(value.objectUrl);
+          void value.cleanupOpfs?.();
         } catch {}
         webrtcReceivedFiles.delete(key);
       }

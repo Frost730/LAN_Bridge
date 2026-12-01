@@ -18,6 +18,7 @@ import {
 import { TransferItem } from '../types';
 import { formatBytes, formatSpeed, formatETA } from '../utils/formatters';
 import { webrtcReceivedFiles } from '../services/webrtc';
+import { buildZipBlob } from '../utils/clientZip';
 
 interface TransferCardProps {
   transfer: TransferItem;
@@ -44,23 +45,34 @@ export const TransferCard: React.FC<TransferCardProps> = React.memo(({
 
   const [showFileList, setShowFileList] = useState(false);
   const [savedFileIds, setSavedFileIds] = useState<Set<string>>(new Set());
+  const [isBundlingZip, setIsBundlingZip] = useState(false);
 
   const markFileSaved = (id: string) => {
     setSavedFileIds((prev) => new Set(prev).add(id));
   };
 
+  const getDownloadQuery = () => {
+    try {
+      const devId = localStorage.getItem('lanbridge_device_id');
+      return devId ? `?device_id=${encodeURIComponent(devId)}` : '';
+    } catch {
+      return '';
+    }
+  };
+
   const getFileDownloadUrl = (fileId?: string) => {
+    const q = getDownloadQuery();
     if (fileId) {
       const webrtcFile = webrtcReceivedFiles.get(`${transfer.transfer_id}:${fileId}`);
       if (webrtcFile) return webrtcFile.objectUrl;
-      return `/api/transfers/${transfer.transfer_id}/files/${fileId}/download`;
+      return `/api/transfers/${transfer.transfer_id}/files/${fileId}/download${q}`;
     }
     if (transfer.files?.[0]?.file_id) {
       const webrtcFile = webrtcReceivedFiles.get(`${transfer.transfer_id}:${transfer.files[0].file_id}`);
       if (webrtcFile) return webrtcFile.objectUrl;
-      return `/api/transfers/${transfer.transfer_id}/files/${transfer.files[0].file_id}/download`;
+      return `/api/transfers/${transfer.transfer_id}/files/${transfer.files[0].file_id}/download${q}`;
     }
-    return `/api/transfers/${transfer.transfer_id}/download`;
+    return `/api/transfers/${transfer.transfer_id}/download${q}`;
   };
 
   const isMultiFile = transfer.is_folder || (transfer.files && transfer.files.length > 1);
@@ -162,9 +174,46 @@ export const TransferCard: React.FC<TransferCardProps> = React.memo(({
               transfer.transport === 'webrtc' ? (
                 <button
                   type="button"
-                  onClick={() => {
+                  disabled={isBundlingZip}
+                  onClick={async () => {
+                    if (isBundlingZip) return;
+                    const entries: Array<{ name: string; blob: Blob }> = [];
+                    let totalZipBytes = 0;
+                    transfer.files.forEach((f) => {
+                      const item = webrtcReceivedFiles.get(`${transfer.transfer_id}:${f.file_id}`);
+                      if (item?.blob) {
+                        entries.push({ name: f.relative_path || f.filename, blob: item.blob });
+                        totalZipBytes += item.blob.size;
+                      }
+                    });
+
+                    // Package into a single client-side ZIP (avoids mobile browser multi-download blocking)
+                    // Classic 32-bit ZIP limit is 4GB; fall back to sequential download above 3.8GB
+                    if (entries.length > 0 && totalZipBytes < 3.8 * 1024 * 1024 * 1024) {
+                      setIsBundlingZip(true);
+                      try {
+                        const zipBlob = await buildZipBlob(entries);
+                        const zipUrl = URL.createObjectURL(zipBlob);
+                        const a = document.createElement('a');
+                        a.href = zipUrl;
+                        a.download = transfer.is_folder
+                          ? `${transfer.root_name || 'Folder'}.zip`
+                          : `${transfer.transfer_id.slice(0, 8)}_files.zip`;
+                        document.body.appendChild(a);
+                        a.click();
+                        document.body.removeChild(a);
+                        setTimeout(() => URL.revokeObjectURL(zipUrl), 30000);
+                        markFileSaved('all_zip');
+                        transfer.files.forEach((f) => markFileSaved(f.file_id));
+                        return;
+                      } catch (err) {
+                        console.warn('[TransferCard] Client ZIP packaging failed, using sequential save:', err);
+                      } finally {
+                        setIsBundlingZip(false);
+                      }
+                    }
+
                     markFileSaved('all_zip');
-                    // Sequentially download each WebRTC file using its objectUrl
                     transfer.files.forEach((f, idx) => {
                       const item = webrtcReceivedFiles.get(`${transfer.transfer_id}:${f.file_id}`);
                       if (item?.objectUrl) {
@@ -180,15 +229,21 @@ export const TransferCard: React.FC<TransferCardProps> = React.memo(({
                       }
                     });
                   }}
-                  className="flex items-center space-x-1.5 px-3 py-1.5 min-h-[36px] rounded-xl bg-brand-600 hover:bg-brand-500 text-white text-xs font-semibold shadow-sm transition-all select-none"
-                  title="Save all files to your device"
+                  className="flex items-center space-x-1.5 px-3 py-1.5 min-h-[36px] rounded-xl bg-brand-600 hover:bg-brand-500 disabled:opacity-60 text-white text-xs font-semibold shadow-sm transition-all select-none"
+                  title="Save all files as a ZIP archive"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  <span>{savedFileIds.has('all_zip') ? 'Save All Again' : 'Save All'}</span>
+                  <span>
+                    {isBundlingZip
+                      ? 'Preparing ZIP...'
+                      : savedFileIds.has('all_zip')
+                      ? 'Save All Again'
+                      : 'Save All (ZIP)'}
+                  </span>
                 </button>
               ) : (
                 <a
-                  href={`/api/transfers/${transfer.transfer_id}/download-zip`}
+                  href={`/api/transfers/${transfer.transfer_id}/download-zip${getDownloadQuery()}`}
                   download
                   onClick={() => markFileSaved('all_zip')}
                   className="flex items-center space-x-1.5 px-3 py-1.5 min-h-[36px] rounded-xl bg-brand-600 hover:bg-brand-500 text-white text-xs font-semibold shadow-sm transition-all select-none"
