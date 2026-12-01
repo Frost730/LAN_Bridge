@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Settings, Shield, Zap, Bell, Palette, HardDrive, Check, Save, Power, RotateCcw, Cloud, Sun, Moon, Monitor } from 'lucide-react';
+import { Settings, Shield, Zap, Bell, Palette, HardDrive, Check, Save, Power, RotateCcw, Sun, Moon, Monitor } from 'lucide-react';
 import { AppSettings, DeviceInfo } from '../types';
 import { api } from '../services/api';
 import { Theme } from '../hooks/useTheme';
@@ -118,7 +118,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           Application Settings
         </h2>
         <p className="text-xs text-slate-500 dark:text-slate-400">
-          Configure local device identity, security, transfer concurrency, and theme.
+          Manage your device name, privacy, speed, and theme.
         </p>
       </div>
 
@@ -134,9 +134,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
           <div>
             <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-              {hostDevice?.is_cloud
-                ? 'Your Device Name (Visible to Connected Peers)'
-                : 'Device Name (Visible on Local Network)'}
+              Device Name
             </label>
             <input
               type="text"
@@ -146,9 +144,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-brand-500"
             />
             <p className="text-[11px] text-slate-500 mt-1.5">
-              {hostDevice?.is_cloud
-                ? 'This name identifies your device when sending or receiving files through the cloud relay.'
-                : 'Broadcasted via mDNS to nearby devices on your Wi-Fi / LAN.'}
+              Shown to nearby and paired devices.
             </p>
           </div>
 
@@ -159,7 +155,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   Disconnect & Unpair Device
                 </span>
                 <span className="text-[11px] text-slate-500">
-                  Disconnects this device from the host and removes stored session tokens.
+                  Disconnects this device and clears its session.
                 </span>
               </div>
               <button
@@ -185,12 +181,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           {hostDevice?.is_cloud ? (
             <div className="flex items-start space-x-3 p-3.5 rounded-xl bg-emerald-50/60 dark:bg-emerald-950/30 border border-emerald-200/60 dark:border-emerald-900/40">
               <Shield className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
-              <div className="space-y-1">
+              <div className="space-y-0.5">
                 <span className="text-xs font-semibold text-emerald-950 dark:text-emerald-200 block">
-                  End-to-End Transfer Confirmation
+                  Transfer Confirmation Active
                 </span>
-                <span className="text-[11px] text-emerald-800/80 dark:text-emerald-300/80 block leading-relaxed">
-                  Incoming transfers always require explicit approval on your device. WebRTC P2P streams files directly user-to-user (using disk-backed OPFS for large files), and HTTP relay automatically falls back only if Strict P2P is off.
+                <span className="text-[11px] text-emerald-800/80 dark:text-emerald-300/80 block">
+                  Incoming transfers require your approval before starting.
                 </span>
               </div>
             </div>
@@ -201,7 +197,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   Require Manual Approval for New Devices
                 </span>
                 <span className="text-[11px] text-slate-500">
-                  Untrusted devices must be accepted on the host screen before transferring.
+                  Untrusted devices must be accepted before transferring.
                 </span>
               </div>
               <input
@@ -216,10 +212,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           <label className="flex items-center justify-between cursor-pointer pt-3 border-t border-slate-100 dark:border-slate-800">
             <div className="pr-3">
               <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 block">
-                Strict Direct P2P Only (Never Upload to Server)
+                Direct Peer-to-Peer Only
               </span>
               <span className="text-[11px] text-slate-500 block">
-                Requires encrypted WebRTC user-to-user streaming (with disk-backed OPFS for large files) and blocks fallback to the server HTTP relay if firewalls/NATs block P2P.
+                Send files directly between devices without falling back to a relay.
               </span>
             </div>
             <input
@@ -240,14 +236,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           <div className="flex items-center space-x-2">
             <Zap className="w-5 h-5 text-amber-500" />
             <h3 className="font-bold text-sm text-slate-900 dark:text-white">
-              Transfer Engine & Performance
+              Transfer & Performance
             </h3>
           </div>
 
           <div>
             <div className="flex justify-between items-center mb-1.5">
               <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                Concurrent Transfer Limit: {settings.concurrent_transfers} {settings.concurrent_transfers > 1 ? '(Parallel streaming active)' : '(Single file queue)'}
+                Concurrent Transfers: {settings.concurrent_transfers}
               </label>
             </div>
             <input
@@ -266,7 +262,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
           <div>
             <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-              Streaming Chunk Size
+              Chunk Size
             </label>
             <select
               value={settings.chunk_size}
@@ -277,9 +273,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               }}
               className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-200 focus:outline-none"
             >
-              <option value={1048576}>1 MB (Low Memory / Mobile)</option>
-              <option value={2097152}>2 MB (Balanced - Recommended)</option>
-              <option value={4194304}>4 MB (High Throughput / Gigabit LAN)</option>
+              <option value={1048576}>1 MB (Mobile)</option>
+              <option value={2097152}>2 MB (Balanced)</option>
+              <option value={4194304}>4 MB (Fast LAN)</option>
             </select>
           </div>
 
@@ -289,7 +285,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 Performance Mode
               </span>
               <span className="text-[11px] text-slate-500">
-                Optimizes streaming buffers (4MB flow-control) and throttles UI render cycles to maximize gigabit throughput.
+                Optimize throughput for large transfers.
               </span>
             </div>
             <input
@@ -342,10 +338,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           <label className="flex items-center justify-between cursor-pointer pt-3 border-t border-slate-100 dark:border-slate-800">
             <div>
               <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 block">
-                OS & Browser Notifications
+                Notifications
               </span>
               <span className="text-[11px] text-slate-500">
-                Receive system toast notifications for incoming file requests, pairing, and transfer completions.
+                Notify for incoming requests and completed transfers.
               </span>
             </div>
             <input
@@ -361,24 +357,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           </label>
         </div>
 
-        {/* Server Host Controls (Cloud vs Local Desktop) */}
-        {hostDevice?.can_shutdown === false ? (
-          <div className="bg-slate-100/70 dark:bg-slate-900/60 rounded-2xl p-6 border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div>
-              <div className="flex items-center space-x-2 text-slate-800 dark:text-slate-200">
-                <Cloud className="w-5 h-5 text-brand-500" />
-                <h3 className="font-bold text-sm">Cloud-Managed Server</h3>
-              </div>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                LANBridge is running in cloud mode. Server lifecycle is continuously maintained by your cloud container.
-              </p>
-            </div>
-            <span className="inline-flex items-center px-3.5 py-1.5 rounded-full bg-emerald-100 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-400 text-xs font-semibold shrink-0">
-              <span className="w-2 h-2 rounded-full bg-emerald-500 mr-2 animate-pulse" />
-              Cloud Active
-            </span>
-          </div>
-        ) : (
+        {/* Local Host Server Controls */}
+        {hostDevice?.can_shutdown !== false && (
           <div className="bg-slate-100/70 dark:bg-slate-900/60 rounded-2xl p-6 border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
               <div className="flex items-center space-x-2 text-slate-800 dark:text-slate-200">
