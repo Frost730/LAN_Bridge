@@ -481,7 +481,7 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
 
       if (shouldTryWebRTC) {
         try {
-          const channel = await webrtcManager.connectToPeer(targetDeviceId, 7000, strictP2POnly);
+          const channel = await webrtcManager.connectToPeer(targetDeviceId, strictP2POnly ? 8000 : 3500, strictP2POnly);
           if (channel && channel.readyState === 'open') {
             const ctrl = activeControlRef.current.get(transferId) || { paused: false, cancelled: false };
             if (ctrl.cancelled) {
@@ -1004,16 +1004,17 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
   ) => {
     setIsSending(true);
     try {
-      // 1. Prepare metadata & hashes (cap pre-send SHA-256 at 128 MB cumulative to keep large batches instant)
+      // 1. Prepare metadata & hashes (keep synchronous pre-hashing under 16MB total / 8MB on mobile for instant start)
       const preparedFiles = [];
       const fileMappings = [];
-      let hashedBytesBudget = 128 * 1024 * 1024;
+      const isMobileClient = getTransferConfig().isMobile;
+      let hashedBytesBudget = isMobileClient ? 8 * 1024 * 1024 : 16 * 1024 * 1024;
 
       for (let i = 0; i < files.length; i++) {
         const item = files[i];
         const fileId = `file_${i}_${Date.now()}`;
         const { file: resolvedFile, size: actualSize } = await getResolvedFileAndSize(item.file);
-        const skipPreHash = actualSize > hashedBytesBudget || files.length > 50;
+        const skipPreHash = actualSize > hashedBytesBudget || files.length > 25;
         const hash = await calculateFileSHA256(resolvedFile, undefined, skipPreHash);
         if (hash) {
           hashedBytesBudget = Math.max(0, hashedBytesBudget - actualSize);

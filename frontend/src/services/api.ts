@@ -196,7 +196,7 @@ export const api = {
     chunkIndex: number,
     offset: number,
     chunkBlob: Blob | ArrayBuffer,
-    timeoutMs = 35000
+    timeoutMs = 90000
   ) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);

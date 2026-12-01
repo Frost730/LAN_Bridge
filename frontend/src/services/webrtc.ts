@@ -22,24 +22,18 @@ export type WebRTCFileReceivedCallback = (
 ) => void;
 
 const ICE_SERVERS: RTCIceServer[] = [
-  // Local host candidates work 100% offline on LAN without external servers
-  // Redundant public STUN servers for NAT traversal across different networks
+  // Fast primary STUN servers (minimizes ICE gathering delay on first share)
   {
     urls: [
       'stun:stun.l.google.com:19302',
-      'stun:stun1.l.google.com:19302',
-      'stun:stun2.l.google.com:19302',
       'stun:stun.cloudflare.com:3478',
-      'stun:stun.services.mozilla.com',
-      'stun:global.stun.twilio.com:3478',
     ],
   },
   // OpenRelay community TURN servers by Metered.ca (Free, zero-config, no card needed)
   {
     urls: [
       'turn:openrelay.metered.ca:80',
-      'turn:openrelay.metered.ca:443',
-      'turns:openrelay.metered.ca:443?transport=tcp',
+      'turn:openrelay.metered.ca:443?transport=tcp',
     ],
     username: 'openrelayproject',
     credential: 'openrelayproject',
@@ -157,12 +151,23 @@ class WebRTCManager {
   public isWebRTCFailed(targetDeviceId: string): boolean {
     const failedAt = this.failedPeers.get(targetDeviceId);
     if (!failedAt) return false;
-    // Allow WebRTC to be re-attempted after 20s
-    if (Date.now() - failedAt > 20000) {
+    // Allow WebRTC to be re-attempted after 60s
+    if (Date.now() - failedAt > 60000) {
       this.failedPeers.delete(targetDeviceId);
       return false;
     }
     return true;
+  }
+
+  public prewarmPeer(targetDeviceId: string): void {
+    const localId = this.getLocalDeviceId();
+    if (!localId || !targetDeviceId || localId === targetDeviceId) return;
+    // Deterministic initiator tie-breaker: only the smaller ID initiates background pre-warm
+    if (localId >= targetDeviceId) return;
+    const existing = this.dataChannels.get(targetDeviceId);
+    if (existing && (existing.readyState === 'open' || existing.readyState === 'connecting')) return;
+    if (this.pendingConnections.has(targetDeviceId) || this.isWebRTCFailed(targetDeviceId)) return;
+    this.connectToPeer(targetDeviceId, 5000).catch(() => {});
   }
 
   public markWebRTCFailed(targetDeviceId: string): void {
@@ -330,8 +335,8 @@ class WebRTCManager {
     };
   }
 
-  // Deduplicated peer DataChannel establishment with generous cross-network timeout
-  public async connectToPeer(targetDeviceId: string, timeoutMs = 7000, ignoreCooldown = false): Promise<RTCDataChannel> {
+  // Deduplicated peer DataChannel establishment with fast fallback timeout
+  public async connectToPeer(targetDeviceId: string, timeoutMs = 3500, ignoreCooldown = false): Promise<RTCDataChannel> {
     const existingChannel = this.dataChannels.get(targetDeviceId);
     if (existingChannel && existingChannel.readyState === 'open') {
       return existingChannel;

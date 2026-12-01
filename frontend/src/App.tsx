@@ -18,6 +18,7 @@ import { useDevice } from './hooks/useDevice';
 import { useTransfers } from './hooks/useTransfers';
 import { useChat } from './hooks/useChat';
 import { api } from './services/api';
+import { webrtcManager } from './services/webrtc';
 import { DeviceInfo } from './types';
 
 export function App() {
@@ -112,6 +113,16 @@ export function App() {
     // Request notification permissions gracefully on user interaction
     requestPermission();
   }, [localDevice, requestPermission]);
+
+  // Background pre-warm WebRTC DataChannels when online peers appear so first file transfer starts instantaneously
+  useEffect(() => {
+    if (!isConnected || onlineDevices.length === 0) return;
+    onlineDevices.slice(0, 3).forEach((peer) => {
+      if (peer.device_id) {
+        webrtcManager.prewarmPeer(peer.device_id);
+      }
+    });
+  }, [isConnected, onlineDevices]);
 
   const activeTransfersCount = transfers.filter(
     (t) => t.status === 'transferring' || t.status === 'paused'

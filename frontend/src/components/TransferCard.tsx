@@ -340,8 +340,8 @@ export const TransferCard: React.FC<TransferCardProps> = React.memo(({
             </span>
           )}
           {isPaused && (
-            <span className="text-amber-600 dark:text-amber-400 font-medium">
-              Paused at {transfer.progress_percentage}%
+            <span className="text-amber-600 dark:text-amber-400 font-medium" title={transfer.error_message || undefined}>
+              {transfer.error_message || `Paused at ${transfer.progress_percentage}%`}
             </span>
           )}
           {(isFailed || isCancelled) && (
