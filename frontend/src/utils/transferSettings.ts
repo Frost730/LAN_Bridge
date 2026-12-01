@@ -3,6 +3,7 @@ export interface TransferEngineConfig {
   chunkSize: number;
   performanceMode: boolean;
   isMobile: boolean;
+  isCloudRelay: boolean;
   strictP2POnly: boolean;
 }
 
@@ -18,11 +19,11 @@ export function getTransferConfig(): TransferEngineConfig {
   const perf = localStorage.getItem('lanbridge_performance_mode') === 'true';
   const strictP2POnly = localStorage.getItem('lanbridge_strict_p2p') === 'true';
   const defaultConcurrency = isMobile ? '2' : '3';
-  // Smaller chunks on cloud WAN relay prevent 35-90s socket timeouts and give responsive speed metrics
+  // Balanced 1MB (mobile) / 2MB (desktop) chunks for parallel HTTP/2 WAN relay pipelines
   const defaultChunkSize = isCloudRelay
     ? isMobile
-      ? '524288'   // 512 KB on mobile cloud relay
-      : '1048576'  // 1 MB on desktop cloud relay
+      ? '1048576'  // 1 MB on mobile cloud relay
+      : '2097152'  // 2 MB on desktop cloud relay
     : isMobile
     ? '2097152'    // 2 MB on mobile LAN
     : '4194304';   // 4 MB on desktop LAN
@@ -43,6 +44,7 @@ export function getTransferConfig(): TransferEngineConfig {
     chunkSize: isCloudRelay && !rawSavedChunk ? parseInt(defaultChunkSize, 10) : chunkSize,
     performanceMode: perf,
     isMobile: isMobile,
+    isCloudRelay,
     strictP2POnly,
   };
 }

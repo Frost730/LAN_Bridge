@@ -36,8 +36,11 @@ class ActiveFile:
         self.chunk_size: int = chunk_size or 2097152
 
     def to_dict(self) -> dict:
-        total_chunks = max(1, (self.size + self.chunk_size - 1) // self.chunk_size)
-        missing = [i for i in range(total_chunks) if i not in self.chunks_received]
+        if self.status == FileTransferState.COMPLETED:
+            missing = []
+        else:
+            total_chunks = max(1, (self.size + self.chunk_size - 1) // self.chunk_size)
+            missing = [i for i in range(total_chunks) if i not in self.chunks_received]
         return {
             "file_id": self.file_id,
             "filename": self.filename,

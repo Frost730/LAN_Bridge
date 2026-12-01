@@ -116,8 +116,17 @@ async def apply_security_headers(request: Request, call_next):
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
 
-# GZip Compression Middleware (Compresses responses >= 1000 bytes)
-app.add_middleware(GZipMiddleware, minimum_size=1000)
+# GZip Compression Middleware for API/text payloads; bypass binary file downloads so streams keep Content-Length and zero CPU overhead
+class BinaryAwareGZipMiddleware(GZipMiddleware):
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            path = scope.get("path", "")
+            if path.startswith("/api/transfers/") and (path.endswith("/download") or path.endswith("/download-zip")):
+                await self.app(scope, receive, send)
+                return
+        await super().__call__(scope, receive, send)
+
+app.add_middleware(BinaryAwareGZipMiddleware, minimum_size=1000)
 
 # Permitted CORS and WebSocket origin patterns:
 # - Localhost / loopback on any port

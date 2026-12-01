@@ -8,11 +8,12 @@ import { getTransferConfig } from '../utils/transferSettings';
 import { SpeedCalculator } from '../utils/speed';
 import { formatBytes } from '../utils/formatters';
 
-// Global upload limiter to prevent HTTP/1.1 socket exhaustion (browser 6-connection host limit)
-// and prevent parallel transfers from choking each other or hitting timeout aborts.
+// Global upload limiter: HTTP/2 multiplexed cloud hosts support 8 concurrent streams cleanly;
+// HTTP/1.1 LAN hosts stay under the 6-connection browser socket limit.
 class GlobalUploadLimiter {
   private active = 0;
-  private maxActive = 4;
+  private maxActive =
+    typeof window !== 'undefined' && window.location.protocol === 'https:' ? 8 : 5;
   private waitQueue: Array<() => void> = [];
 
   public async acquire(timeoutMs = 25000): Promise<() => void> {
@@ -110,6 +111,9 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
   // Set of transfer IDs explicitly switched to HTTP Relay after a P2P timeout
   const forceHttpByTransferRef = useRef<Set<string>>(new Set());
 
+  // Set of transfer IDs resumed after pause/interruption (triggers server chunk resume check)
+  const isResumingRef = useRef<Set<string>>(new Set());
+
   // Always compute correct direction relative to current device
   const normalizeTransfer = useCallback((t: TransferItem): TransferItem => ({
     ...t,
@@ -135,6 +139,9 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
           ) {
             const files = localFilesRef.current.get(incoming.transfer_id);
             if (files && files.length > 0) {
+              if (incoming.bytes_transferred > 0) {
+                isResumingRef.current.add(incoming.transfer_id);
+              }
               executeTransferSendingRef.current(incoming.transfer_id, files);
             }
           }
@@ -200,19 +207,23 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
       const totalSize = file.size;
       const totalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE));
 
-      // Query server for already-received chunks (essential for RESUME capability!)
+      // Query server for already-received chunks ONLY if resuming/recovering (avoids extra WAN RTT on fresh transfers)
       let receivedChunks: Set<number> | null = null;
-      try {
-        const serverStatus = await api.getTransfer(transferId);
-        const serverFile = serverStatus?.files?.find((f) => f.file_id === item.fileId);
-        if (serverFile && Array.isArray(serverFile.chunks_received) && serverFile.chunks_received.length > 0) {
-          receivedChunks = new Set(serverFile.chunks_received);
-          totalUploadedBytes += serverFile.bytes_received || 0;
-        } else if (serverFile && serverFile.bytes_received === 0) {
-          receivedChunks = new Set();
+      const shouldQueryResume =
+        forceHttpByTransferRef.current.has(transferId) || isResumingRef.current.has(transferId);
+      if (shouldQueryResume) {
+        try {
+          const serverStatus = await api.getTransfer(transferId);
+          const serverFile = serverStatus?.files?.find((f) => f.file_id === item.fileId);
+          if (serverFile && Array.isArray(serverFile.chunks_received) && serverFile.chunks_received.length > 0) {
+            receivedChunks = new Set(serverFile.chunks_received);
+            totalUploadedBytes += serverFile.bytes_received || 0;
+          } else if (serverFile && serverFile.bytes_received === 0) {
+            receivedChunks = new Set();
+          }
+        } catch {
+          // Fallback to sending all chunks
         }
-      } catch {
-        // Fallback to sending all chunks
       }
 
       // Collect pending chunk indices to send
@@ -227,12 +238,12 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
         return;
       }
 
-      // Platform-adaptive chunk concurrency: 2 in-flight chunks on mobile, 3 on desktop
+      // Adaptive chunk concurrency: higher parallelism over HTTP/2 cloud WAN to overcome latency
       const isMobile = engineConfig.isMobile;
-      const CHUNK_CONCURRENCY = Math.max(
-        1,
-        Math.min(isMobile ? 2 : 3, pendingIndices.length)
-      );
+      const desiredConcurrency = engineConfig.isCloudRelay
+        ? (isMobile ? 4 : 6)
+        : (isMobile ? 3 : 4);
+      const CHUNK_CONCURRENCY = Math.max(1, Math.min(desiredConcurrency, pendingIndices.length));
       let nextChunkIdxPtr = 0;
 
       const chunkWorker = async () => {
@@ -1000,6 +1011,7 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
           ctrl.paused = false;
         }
 
+        isResumingRef.current.add(transferId);
         // If this device is the sender and the transfer loop is not actively running, resume it
         const files = localFilesRef.current.get(transferId);
         if (files && !activeSendingTransfersRef.current.has(transferId)) {
@@ -1054,6 +1066,7 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
         activeControlRef.current.delete(data.transfer_id);
         strictP2PByTransferRef.current.delete(data.transfer_id);
         forceHttpByTransferRef.current.delete(data.transfer_id);
+        isResumingRef.current.delete(data.transfer_id);
         setTransfers((prev) => prev.filter((t) => t.transfer_id !== data.transfer_id));
       }
     });
@@ -1269,6 +1282,7 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
     }
 
     // 4. Restart transfer streaming if not already running in background
+    isResumingRef.current.add(transferId);
     const files = localFilesRef.current.get(transferId);
     if (files && !activeSendingTransfersRef.current.has(transferId)) {
       executeTransferSendingRef.current(transferId, files);

@@ -4,6 +4,19 @@ from abc import ABC, abstractmethod
 from typing import Optional, AsyncGenerator
 
 def _write_at_offset(file_path: str, offset: int, data: bytes) -> int:
+    if hasattr(os, "pwrite"):
+        fd = os.open(file_path, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            written = 0
+            view = memoryview(data)
+            while written < len(data):
+                n = os.pwrite(fd, view[written:], offset + written)
+                if n <= 0:
+                    raise OSError("pwrite returned 0 bytes")
+                written += n
+            return written
+        finally:
+            os.close(fd)
     mode = "r+b" if os.path.exists(file_path) else "w+b"
     with open(file_path, mode) as f:
         f.seek(offset)

@@ -414,26 +414,41 @@ class TransferManager:
             temp_path = settings.TEMP_DIR / f"{session.transfer_id}_{file_obj.file_id}.part"
             file_obj.temp_filepath = str(temp_path)
 
-        # Ensure per-file lock to serialize concurrent disk writes on Windows
+        # On POSIX (os.pwrite), concurrent positional disk writes are atomic and run in parallel
+        # before acquiring the per-file lock for metadata tracking and finalization.
         lock = self._file_locks.setdefault(file_id, asyncio.Lock())
-        async with lock:
-            # Write chunk at offset
+        if hasattr(os, "pwrite"):
             await self._transport.write_chunk(file_obj.temp_filepath, offset, data)
+            async with lock:
+                chunk_len = len(data)
+                if chunk_index not in file_obj.chunks_received:
+                    file_obj.chunks_received.add(chunk_index)
+                    file_obj.bytes_received += chunk_len
 
-            chunk_len = len(data)
-            if chunk_index not in file_obj.chunks_received:
-                file_obj.chunks_received.add(chunk_index)
-                file_obj.bytes_received += chunk_len
+                session.speed_calc.record(session.bytes_transferred)
 
-            # Update speed metrics
-            session.speed_calc.record(session.bytes_transferred)
+                if file_obj.bytes_received >= file_obj.size:
+                    verified, err = await self._verify_and_finalize_file(session, file_obj)
+                    if not verified:
+                        return False, err
+                    self._file_locks.pop(file_id, None)
+        else:
+            # Windows fallback: serialize file open/seek/write under per-file lock
+            async with lock:
+                await self._transport.write_chunk(file_obj.temp_filepath, offset, data)
 
-            # Check if this file has completed all declared bytes
-            if file_obj.bytes_received >= file_obj.size:
-                verified, err = await self._verify_and_finalize_file(session, file_obj)
-                if not verified:
-                    return False, err
-                self._file_locks.pop(file_id, None)
+                chunk_len = len(data)
+                if chunk_index not in file_obj.chunks_received:
+                    file_obj.chunks_received.add(chunk_index)
+                    file_obj.bytes_received += chunk_len
+
+                session.speed_calc.record(session.bytes_transferred)
+
+                if file_obj.bytes_received >= file_obj.size:
+                    verified, err = await self._verify_and_finalize_file(session, file_obj)
+                    if not verified:
+                        return False, err
+                    self._file_locks.pop(file_id, None)
 
         # Check if entire transfer has completed
         all_completed = all(f.status == FileTransferState.COMPLETED for f in session.files.values())
