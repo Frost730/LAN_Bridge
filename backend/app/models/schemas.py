@@ -55,6 +55,7 @@ class TransferCreatePayload(BaseModel):
     files: List[TransferFileMetadata] = Field(..., min_length=1, max_length=10000)
     is_encrypted: Optional[bool] = False
     encryption_key: Optional[str] = Field(None, max_length=512)
+    strict_p2p: Optional[bool] = False
 
 class TransferFileStatus(BaseModel):
     file_id: str
@@ -83,6 +84,7 @@ class TransferDetailsResponse(BaseModel):
     root_name: str
     files: List[TransferFileStatus]
     is_encrypted: Optional[bool] = False
+    strict_p2p: Optional[bool] = False
     created_at: float
     completed_at: Optional[float] = None
     error_message: Optional[str] = None

@@ -57,6 +57,7 @@ export interface TransferItem {
   is_folder: boolean;
   root_name: string;
   is_encrypted?: boolean;
+  strict_p2p?: boolean;
   files: TransferFileStatus[];
   created_at: number;
   completed_at?: number | null;

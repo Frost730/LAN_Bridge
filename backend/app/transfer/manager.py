@@ -68,7 +68,8 @@ class TransferSession:
         root_name: str,
         files: List[ActiveFile],
         is_encrypted: bool = False,
-        encryption_key: Optional[str] = None
+        encryption_key: Optional[str] = None,
+        strict_p2p: bool = False
     ):
         self.transfer_id = transfer_id
         self.sender_device_id = sender_device_id
@@ -79,13 +80,14 @@ class TransferSession:
         self.root_name = root_name
         self.is_encrypted = is_encrypted
         self.encryption_key = encryption_key
+        self.strict_p2p = strict_p2p
         self.status: TransferState = TransferState.WAITING_FOR_ACCEPTANCE
         self.files: Dict[str, ActiveFile] = {f.file_id: f for f in files}
         self.total_size: int = sum(f.size for f in files)
         self.created_at: float = time.time()
         self.completed_at: Optional[float] = None
         self.error_message: Optional[str] = None
-        self.transport: str = "http"
+        self.transport: str = "webrtc" if strict_p2p else "http"
         self.speed_calc = SpeedCalculator()
         self.history_recorded: bool = False
         self.last_progress_broadcast: float = 0.0
@@ -120,6 +122,7 @@ class TransferSession:
             "is_folder": self.is_folder,
             "root_name": self.root_name,
             "is_encrypted": self.is_encrypted,
+            "strict_p2p": self.strict_p2p,
             "files": [f.to_dict() for f in self.files.values()],
             "transport": self.transport,
             "created_at": self.created_at,
@@ -152,7 +155,8 @@ class TransferManager:
         files_data: List[dict],
         chunk_size: int = 2097152,
         is_encrypted: bool = False,
-        encryption_key: Optional[str] = None
+        encryption_key: Optional[str] = None,
+        strict_p2p: bool = False
     ) -> TransferSession:
         active_files = [
             ActiveFile(
@@ -175,7 +179,8 @@ class TransferManager:
             root_name=root_name,
             files=active_files,
             is_encrypted=is_encrypted,
-            encryption_key=encryption_key
+            encryption_key=encryption_key,
+            strict_p2p=strict_p2p
         )
         self._transfers[transfer_id] = session
         return session

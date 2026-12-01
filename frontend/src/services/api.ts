@@ -124,6 +124,7 @@ export const api = {
     chunk_size?: number;
     is_encrypted?: boolean;
     encryption_key?: string;
+    strict_p2p?: boolean;
     files: Array<{
       file_id: string;
       filename: string;
@@ -148,11 +149,14 @@ export const api = {
       handleResponse<TransferItem>(r)
     ),
 
-  acceptTransfer: (transferId: string, trustDevice = false) =>
-    fetch(`${BASE_URL}/api/transfers/${transferId}/accept?trust_device=${trustDevice}`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-    }).then((r) => handleResponse<TransferItem>(r)),
+  acceptTransfer: (transferId: string, trustDevice = false, strictP2P = false) =>
+    fetch(
+      `${BASE_URL}/api/transfers/${transferId}/accept?trust_device=${trustDevice}&strict_p2p=${strictP2P}`,
+      {
+        method: 'POST',
+        headers: getAuthHeaders(),
+      }
+    ).then((r) => handleResponse<TransferItem>(r)),
 
   rejectTransfer: (transferId: string) =>
     fetch(`${BASE_URL}/api/transfers/${transferId}/reject`, {

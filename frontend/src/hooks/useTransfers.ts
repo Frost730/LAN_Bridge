@@ -104,6 +104,9 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
   // Set of file IDs received per transfer for WebRTC multi-file tracking
   const receivedFilesByTransferRef = useRef<Map<string, Set<string>>>(new Map());
 
+  // Set of transfer IDs where either sender or receiver requires Strict P2P Only
+  const strictP2PByTransferRef = useRef<Set<string>>(new Set());
+
   // Always compute correct direction relative to current device
   const normalizeTransfer = useCallback((t: TransferItem): TransferItem => ({
     ...t,
@@ -331,7 +334,9 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
                 lastErrMsg.includes('507') ||
                 lastErrMsg.includes('storage full') ||
                 lastErrMsg.includes('disk full') ||
-                lastErrMsg.includes('No space')
+                lastErrMsg.includes('No space') ||
+                lastErrMsg.includes('Direct Peer-to-Peer Only') ||
+                lastErrMsg.includes('HTTP relay is blocked')
               ) {
                 ctrl.cancelled = true;
                 break;
@@ -466,10 +471,11 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
     const targetDeviceId = files[0].targetDeviceId;
     const overallTotalSize = files.reduce((acc, f) => acc + f.fileObj.size, 0);
     const engineConfig = getTransferConfig();
-    const strictP2POnly = engineConfig.strictP2POnly;
+    const strictP2POnly =
+      engineConfig.strictP2POnly || strictP2PByTransferRef.current.has(transferId);
 
     try {
-      // 1. Try WebRTC P2P DataChannel first (7s timeout for cross-network ICE/TURN negotiation).
+      // 1. Try WebRTC P2P DataChannel first (12s under Strict P2P, 3.5s fast fallback otherwise).
       // Supports unlimited file sizes when the receiver supports disk-backed OPFS streaming.
       let webrtcSuccess = false;
       let webrtcFailureReason = '';
@@ -481,7 +487,7 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
 
       if (shouldTryWebRTC) {
         try {
-          const channel = await webrtcManager.connectToPeer(targetDeviceId, strictP2POnly ? 8000 : 3500, strictP2POnly);
+          const channel = await webrtcManager.connectToPeer(targetDeviceId, strictP2POnly ? 12000 : 3500, strictP2POnly);
           if (channel && channel.readyState === 'open') {
             const ctrl = activeControlRef.current.get(transferId) || { paused: false, cancelled: false };
             if (ctrl.cancelled) {
@@ -804,6 +810,10 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
       const transferId = data.transfer_id;
       if (!transferId) return;
 
+      if (data.transfer?.strict_p2p) {
+        strictP2PByTransferRef.current.add(transferId);
+      }
+
       // Duplicate prevention: if this transfer is already actively streaming, ignore
       if (activeSendingTransfersRef.current.has(transferId)) {
         return;
@@ -838,6 +848,10 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
           const exists = prev.some((t) => t.transfer_id === item.transfer_id);
           return exists ? prev.map((t) => (t.transfer_id === item.transfer_id ? item : t)) : [item, ...prev];
         });
+
+        if (item.strict_p2p) {
+          strictP2PByTransferRef.current.add(item.transfer_id);
+        }
 
         // If this device is the sender and the transfer was just accepted / is transferring,
         // and transmission is not yet running, start streaming now!
@@ -1052,8 +1066,13 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
         is_folder: isFolder,
         root_name: rootName,
         chunk_size: engineConfig.chunkSize,
+        strict_p2p: engineConfig.strictP2POnly,
         files: preparedFiles,
       });
+
+      if (session.strict_p2p || engineConfig.strictP2POnly) {
+        strictP2PByTransferRef.current.add(session.transfer_id);
+      }
 
       // 3. Cache local files & controls immediately
       localFilesRef.current.set(session.transfer_id, fileMappings);
@@ -1085,6 +1104,9 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
           }
           try {
             const current = await api.getTransfer(tid);
+            if (current.strict_p2p) {
+              strictP2PByTransferRef.current.add(tid);
+            }
             if (current.status === 'transferring') {
               clearInterval(pollTimer);
               const files = localFilesRef.current.get(tid);
@@ -1110,7 +1132,8 @@ export function useTransfers(localDevice: DeviceInfo, onNotification?: (title: s
   const acceptIncoming = async (transferId: string, trustDevice = false) => {
     try {
       const currentIncoming = incomingTransfer;
-      await api.acceptTransfer(transferId, trustDevice);
+      const strictP2P = getTransferConfig().strictP2POnly;
+      await api.acceptTransfer(transferId, trustDevice, strictP2P);
       if (trustDevice && currentIncoming?.sender_device_id) {
         try {
           await api.addTrustedDevice({

@@ -102,3 +102,51 @@ def test_completed_session_memory_eviction(tmp_path, monkeypatch):
 
     manager.cleanup_stale_transfers()
     assert manager.get_transfer("old-done-1") is None
+
+
+@pytest.mark.asyncio
+async def test_strict_p2p_blocks_http_chunk_relay(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "db_path", tmp_path / "test_strict_p2p.db")
+    monkeypatch.setattr(settings, "TEMP_DIR", tmp_path / "temp")
+    monkeypatch.setattr(settings, "RECEIVED_DIR", tmp_path / "received")
+    settings.ensure_directories()
+    await db.init_db()
+
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Sender creates a transfer; receiver accepts with strict_p2p=true
+        resp = await client.post(
+            "/api/transfers",
+            json={
+                "sender_device_id": "s-p2p",
+                "sender_name": "Phone",
+                "receiver_device_id": "r-p2p",
+                "is_folder": False,
+                "root_name": "p2p.zip",
+                "files": [
+                    {
+                        "file_id": "f-p2p",
+                        "filename": "p2p.zip",
+                        "relative_path": "p2p.zip",
+                        "size": 100,
+                    }
+                ],
+            },
+        )
+        assert resp.status_code == 200
+        tid = resp.json()["transfer_id"]
+
+        acc = await client.post(
+            f"/api/transfers/{tid}/accept?strict_p2p=true",
+            headers={"x-device-id": "r-p2p"},
+        )
+        assert acc.status_code == 200
+        assert acc.json()["strict_p2p"] is True
+
+        # HTTP chunk upload must now be rejected with 403 Forbidden
+        put_chunk = await client.put(
+            f"/api/transfers/{tid}/files/f-p2p/chunks?chunk_index=0&offset=0",
+            headers={"x-device-id": "s-p2p"},
+            content=b"payload",
+        )
+        assert put_chunk.status_code == 403

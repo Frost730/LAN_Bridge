@@ -69,7 +69,8 @@ async def create_transfer(payload: TransferCreatePayload) -> Dict[str, Any]:
         files_data=sanitized_files,
         chunk_size=payload.chunk_size or 2097152,
         is_encrypted=bool(payload.is_encrypted),
-        encryption_key=payload.encryption_key
+        encryption_key=payload.encryption_key,
+        strict_p2p=bool(payload.strict_p2p)
     )
 
     # Check if sender is trusted specifically by this receiver or auto-approval is enabled locally
@@ -131,12 +132,17 @@ async def accept_transfer(
     transfer_id: str,
     request: Request,
     trust_device: bool = Query(False),
+    strict_p2p: bool = Query(False),
     device_id: Optional[str] = Query(None),
 ) -> Dict[str, Any]:
     session = transfer_manager.get_transfer(transfer_id)
     if not session:
         raise HTTPException(status_code=404, detail="Transfer not found")
     _authorize_transfer_participant(session, request, device_id)
+
+    if strict_p2p:
+        session.strict_p2p = True
+        session.transport = "webrtc"
 
     # If trust_device requested, register sender as trusted specifically for this receiver
     if trust_device and session.sender_device_id:
@@ -311,6 +317,12 @@ async def upload_chunk(
     if not session:
         raise HTTPException(status_code=404, detail="Transfer not found")
     _authorize_transfer_participant(session, request)
+
+    if session.strict_p2p:
+        raise HTTPException(
+            status_code=403,
+            detail="HTTP relay is blocked: Direct Peer-to-Peer Only mode is enabled.",
+        )
 
     file_obj = session.files.get(file_id)
     if not file_obj:
